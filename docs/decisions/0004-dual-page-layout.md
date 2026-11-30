@@ -38,6 +38,27 @@ are a later slice.
   `render_wp_list` and the navigator use it.
 - **Phone width.** `PHONE_CSS` (emitted last) makes `.a2-duo` a block, so the planes stack.
 
+## DP2 — overview views in the right plane
+
+With nothing selected the right plane offers three overviews behind a plain link parameter,
+`?pane=status|board|calendar` (absent or unknown is `status`). The tabs "Status · Board · Calendar"
+sit above the overview, the current one marked `aria-current`; they keep the list's `sort` and drop
+`open` and `month`. A selected work package replaces the overview and shows no tabs. Navigator and
+card links select with `?open=` and keep `sort` but drop `pane` (selecting shows the detail anyway).
+
+- **Status** is the K2-era per-status count table.
+- **Board** is a kanban: one column per open status in the status position order (the order the
+  status table uses; a status the lookup lacks follows, as `#id`), empty columns included with a 0
+  count. Each card links `?open=<id>` and shows the assignee and due date when present. OpenProject
+  groups its boards by status the same way (`frontend/src/app/features/boards`).
+- **Calendar** is a Monday-first month grid (7 columns, weeks as rows) for `?month=YYYY-MM`; an
+  absent or invalid month is the month of the earliest due date in the list, and with no due date
+  there is only the note "No work package in this list has a due date." Previous/next links keep
+  `pane=calendar` and `sort`. OpenProject's calendar module places work packages by start and due
+  date; the port uses `due_date` only.
+
+All three are pure renderers over the rows the list already loaded; no new query.
+
 ## Decision
 
 The folder navigator is the port's choice for the 820px left plane, with the owner's layout. It is
