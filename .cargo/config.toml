@@ -1,0 +1,12 @@
+# Keep foreign SIMD intrinsics out of the crypto crates that OGAR's sign-in
+# stack pulls in (all SIMD comes from `ndarray::simd`), as report-rs and
+# ndarray do:
+#
+# - `curve25519_dalek_backend="serial"`: curve25519-dalek's build.rs otherwise
+#   selects its AVX2 backend.
+# - `poly1305_force_soft`: poly1305 otherwise selects its AVX2 backend.
+#
+# A `RUSTFLAGS` environment variable REPLACES these flags; a caller that sets
+# one must repeat them.
+[build]
+rustflags = ["--cfg", 'curve25519_dalek_backend="serial"', "--cfg", "poly1305_force_soft"]

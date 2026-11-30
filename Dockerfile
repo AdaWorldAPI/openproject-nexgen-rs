@@ -39,6 +39,9 @@ COPY Cargo.toml rust-toolchain.toml ./
 # download it again.
 RUN rustup show active-toolchain || rustup toolchain install
 COPY crates/ crates/
+# The crypto backends cfgs (curve25519_dalek_backend="serial", poly1305_force_soft)
+# live in .cargo/config.toml; without it the image would build the AVX2 backends.
+COPY .cargo/ .cargo/
 
 # SQLx is used in *offline* mode (no DB reachable at build time). The query
 # metadata is embedded via `sqlx::migrate!`, which is compile-time-checked
