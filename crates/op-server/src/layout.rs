@@ -123,11 +123,31 @@ fn region_concept(name: &str) -> &'static str {
 /// rather than a live harvest call.
 #[must_use]
 pub fn left_menu_html() -> String {
+    left_menu_html_at("")
+}
+
+/// Whether the side-menu entry `href` is the page at `current`: the entry's
+/// own route, or a page under it (`/statuses/6` is under `/statuses`). The
+/// board (`/`) is current only on `/` itself.
+#[must_use]
+pub fn is_current(href: &str, current: &str) -> bool {
+    current == href || (href != "/" && current.starts_with(&format!("{href}/")))
+}
+
+/// [`left_menu_html`] with the entry for `current` marked `aria-current="page"`,
+/// as zammad-rs marks the active overview. An empty `current` marks nothing.
+#[must_use]
+pub fn left_menu_html_at(current: &str) -> String {
     let mut out = String::from("<nav class=\"sidemenu\" aria-label=\"Main\">");
     out.push_str("<ul class=\"sidemenu-primary\">");
     for (label, href) in nav::side_menu() {
+        let marked = if !current.is_empty() && is_current(href, current) {
+            " aria-current=\"page\""
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "<li><a href=\"{href}\">{label}</a></li>",
+            "<li><a href=\"{href}\"{marked}>{label}</a></li>",
             href = esc(href),
             label = esc(label),
         ));
@@ -255,6 +275,27 @@ mod tests {
         // Every lane has a page now, so nothing is shown as deferred.
         assert!(!html.contains("Coming soon"), "{html}");
         assert!(!html.contains("aria-disabled=\"true\""), "{html}");
+    }
+
+    #[test]
+    fn the_current_page_is_marked_in_the_side_menu() {
+        let html = left_menu_html_at("/statuses/6");
+        assert!(
+            html.contains("<a href=\"/statuses\" aria-current=\"page\">"),
+            "{html}"
+        );
+        assert_eq!(html.matches("aria-current").count(), 1, "{html}");
+        // The board is current only on `/`, not on every page.
+        let html = left_menu_html_at("/projects/3");
+        assert!(!html.contains("<a href=\"/\" aria-current"), "{html}");
+        assert!(
+            html.contains("<a href=\"/projects\" aria-current=\"page\">"),
+            "{html}"
+        );
+        // `/users` must not match `/users_x`, nor `/types` match `/types-old`.
+        assert!(!is_current("/users", "/users_x"));
+        assert!(is_current("/", "/"));
+        assert!(!left_menu_html().contains("aria-current"));
     }
 
     #[test]

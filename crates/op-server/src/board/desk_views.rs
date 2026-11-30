@@ -18,7 +18,7 @@ use ogar_vocab::canonical_concept_id;
 use op_desk::desk::Rows;
 use serde_json::{json, Value as J};
 
-use super::{esc, page_shell, skin, BREADCRUMB};
+use super::{esc, page_shell, page_shell_at, skin, BREADCRUMB};
 use crate::desk_pages::cell_text;
 use crate::health::AppState;
 
@@ -561,7 +561,8 @@ fn error_page(status: StatusCode, title: &str, message: &str) -> Response {
 /// GET `<route>`.
 pub async fn list(view: &'static DeskView, state: Arc<AppState>) -> Response {
     match read(&state, view, None) {
-        Ok(rows) => Html(page_shell(
+        Ok(rows) => Html(page_shell_at(
+            view.route,
             view.title,
             &format!("{BREADCRUMB}<main>{}</main>", render_view_list(view, &rows)),
         ))
@@ -593,7 +594,8 @@ pub async fn detail(view: &'static DeskView, id: i64, state: Arc<AppState>) -> R
     }
     match read(&state, view, Some(id)) {
         Ok(rows) => match render_view_detail(view, &rows) {
-            Some(fragment) => Html(page_shell(
+            Some(fragment) => Html(page_shell_at(
+                view.route,
                 view.singular,
                 &format!("{BREADCRUMB}<main>{fragment}</main>"),
             ))
