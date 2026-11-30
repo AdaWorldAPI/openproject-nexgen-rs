@@ -128,6 +128,7 @@ pub struct WorkPackageJournalRow {
     pub ignore_non_working_days: bool,
     pub derived_remaining_hours: Option<f64>,
     pub derived_done_ratio: Option<i32>,
+    pub remaining_hours: Option<f64>,
 }
 
 /// Journal with associated user info
@@ -429,7 +430,8 @@ impl JournalRepository {
                    wpj.priority_id, wpj.version_id, wpj.author_id, wpj.done_ratio,
                    wpj.estimated_hours, wpj.start_date, wpj.parent_id, wpj.responsible_id,
                    wpj.derived_estimated_hours, wpj.schedule_manually, wpj.duration,
-                   wpj.ignore_non_working_days, wpj.derived_remaining_hours, wpj.derived_done_ratio
+                   wpj.ignore_non_working_days, wpj.derived_remaining_hours, wpj.derived_done_ratio,
+                   wpj.remaining_hours
             FROM journals j
             LEFT JOIN work_package_journals wpj ON wpj.id = j.data_id AND j.data_type = 'Journal::WorkPackageJournal'
             WHERE j.journable_type = 'WorkPackage' AND j.journable_id = $1
@@ -443,57 +445,8 @@ impl JournalRepository {
         .fetch_all(&self.pool)
         .await?;
 
-        let items: Vec<JournalWithWorkPackageData> = rows
-            .into_iter()
-            .map(|r| {
-                let journal = JournalRow {
-                    id: r.get("id"),
-                    journable_type: r.get("journable_type"),
-                    journable_id: r.get("journable_id"),
-                    user_id: r.get("user_id"),
-                    notes: r.get("notes"),
-                    version: r.get("version"),
-                    data_type: r.get("data_type"),
-                    data_id: r.get("data_id"),
-                    cause: r.get("cause"),
-                    restricted: r.get("restricted"),
-                    created_at: r.get("created_at"),
-                    updated_at: r.get("updated_at"),
-                };
-
-                let data: Option<i64> = r.get("wpj_id");
-                let wp_data = data.map(|wpj_id| WorkPackageJournalRow {
-                    id: wpj_id,
-                    type_id: r.get("type_id"),
-                    project_id: r.get("project_id"),
-                    subject: r.get("subject"),
-                    description: r.get("description"),
-                    due_date: r.get("due_date"),
-                    category_id: r.get("category_id"),
-                    status_id: r.get("status_id"),
-                    assigned_to_id: r.get("assigned_to_id"),
-                    priority_id: r.get("priority_id"),
-                    version_id: r.get("version_id"),
-                    author_id: r.get("author_id"),
-                    done_ratio: r.get("done_ratio"),
-                    estimated_hours: r.get("estimated_hours"),
-                    start_date: r.get("start_date"),
-                    parent_id: r.get("parent_id"),
-                    responsible_id: r.get("responsible_id"),
-                    derived_estimated_hours: r.get("derived_estimated_hours"),
-                    schedule_manually: r.get("schedule_manually"),
-                    duration: r.get("duration"),
-                    ignore_non_working_days: r.get("ignore_non_working_days"),
-                    derived_remaining_hours: r.get("derived_remaining_hours"),
-                    derived_done_ratio: r.get("derived_done_ratio"),
-                });
-
-                JournalWithWorkPackageData {
-                    journal,
-                    data: wp_data,
-                }
-            })
-            .collect();
+        let items: Vec<JournalWithWorkPackageData> =
+            rows.iter().map(work_package_journal_from_row).collect();
 
         let total: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM journals WHERE journable_type = 'WorkPackage' AND journable_id = $1",
@@ -508,6 +461,101 @@ impl JournalRepository {
             limit: pagination.limit,
             offset: pagination.offset,
         })
+    }
+    /// The newest `limit` journals of a work package with their data rows, oldest
+    /// first, and the total number of journals. When the list is cut (`total >
+    /// limit`) one extra, older journal is returned in front, so the oldest
+    /// kept journal has its predecessor's data to diff against; the caller drops
+    /// that first row from the display.
+    pub async fn find_newest_work_package_journals_with_data(
+        &self,
+        work_package_id: i64,
+        limit: i64,
+    ) -> RepositoryResult<(Vec<JournalWithWorkPackageData>, i64)> {
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM journals WHERE journable_type = 'WorkPackage' AND journable_id = $1",
+        )
+        .bind(work_package_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let take = if total > limit { limit + 1 } else { limit };
+        let rows = sqlx::query(
+            r#"
+            SELECT j.id, j.journable_type, j.journable_id, j.user_id, j.notes, j.version,
+                   j.data_type, j.data_id, j.cause, j.restricted, j.created_at, j.updated_at,
+                   wpj.id as wpj_id, wpj.type_id, wpj.project_id, wpj.subject, wpj.description,
+                   wpj.due_date, wpj.category_id, wpj.status_id, wpj.assigned_to_id,
+                   wpj.priority_id, wpj.version_id, wpj.author_id, wpj.done_ratio,
+                   wpj.estimated_hours, wpj.start_date, wpj.parent_id, wpj.responsible_id,
+                   wpj.derived_estimated_hours, wpj.schedule_manually, wpj.duration,
+                   wpj.ignore_non_working_days, wpj.derived_remaining_hours, wpj.derived_done_ratio,
+                   wpj.remaining_hours
+            FROM journals j
+            LEFT JOIN work_package_journals wpj ON wpj.id = j.data_id AND j.data_type = 'Journal::WorkPackageJournal'
+            WHERE j.journable_type = 'WorkPackage' AND j.journable_id = $1
+            ORDER BY j.version DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(work_package_id)
+        .bind(take)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut items: Vec<JournalWithWorkPackageData> =
+            rows.iter().map(work_package_journal_from_row).collect();
+        items.reverse();
+        Ok((items, total))
+    }
+}
+
+/// Map one row of the journals-with-data query.
+fn work_package_journal_from_row(r: &sqlx::postgres::PgRow) -> JournalWithWorkPackageData {
+    let journal = JournalRow {
+        id: r.get("id"),
+        journable_type: r.get("journable_type"),
+        journable_id: r.get("journable_id"),
+        user_id: r.get("user_id"),
+        notes: r.get("notes"),
+        version: r.get("version"),
+        data_type: r.get("data_type"),
+        data_id: r.get("data_id"),
+        cause: r.get("cause"),
+        restricted: r.get("restricted"),
+        created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
+    };
+
+    let data: Option<i64> = r.get("wpj_id");
+    let wp_data = data.map(|wpj_id| WorkPackageJournalRow {
+        id: wpj_id,
+        type_id: r.get("type_id"),
+        project_id: r.get("project_id"),
+        subject: r.get("subject"),
+        description: r.get("description"),
+        due_date: r.get("due_date"),
+        category_id: r.get("category_id"),
+        status_id: r.get("status_id"),
+        assigned_to_id: r.get("assigned_to_id"),
+        priority_id: r.get("priority_id"),
+        version_id: r.get("version_id"),
+        author_id: r.get("author_id"),
+        done_ratio: r.get("done_ratio"),
+        estimated_hours: r.get("estimated_hours"),
+        start_date: r.get("start_date"),
+        parent_id: r.get("parent_id"),
+        responsible_id: r.get("responsible_id"),
+        derived_estimated_hours: r.get("derived_estimated_hours"),
+        schedule_manually: r.get("schedule_manually"),
+        duration: r.get("duration"),
+        ignore_non_working_days: r.get("ignore_non_working_days"),
+        derived_remaining_hours: r.get("derived_remaining_hours"),
+        derived_done_ratio: r.get("derived_done_ratio"),
+        remaining_hours: r.get("remaining_hours"),
+    });
+
+    JournalWithWorkPackageData {
+        journal,
+        data: wp_data,
     }
 }
 

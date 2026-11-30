@@ -86,6 +86,34 @@ impl WorkPackageRepository {
         Self { pool }
     }
 
+    /// `(id, subject)` of the work packages `ids`, in one query. Ids that do not
+    /// exist are absent from the result.
+    pub async fn find_subjects(&self, ids: &[i64]) -> RepositoryResult<Vec<(i64, String)>> {
+        Ok(
+            sqlx::query_as::<_, (i64, String)>(
+                "SELECT id, subject FROM work_packages WHERE id = ANY($1) ORDER BY id",
+            )
+            .bind(ids)
+            .fetch_all(&self.pool)
+            .await?,
+        )
+    }
+
+    /// `(id, subject)` of the children of `parent_id`, by id.
+    pub async fn find_child_subjects(
+        &self,
+        parent_id: i64,
+    ) -> RepositoryResult<Vec<(i64, String)>> {
+        Ok(
+            sqlx::query_as::<_, (i64, String)>(
+                "SELECT id, subject FROM work_packages WHERE parent_id = $1 ORDER BY id",
+            )
+            .bind(parent_id)
+            .fetch_all(&self.pool)
+            .await?,
+        )
+    }
+
     /// Find work packages by project ID
     pub async fn find_by_project(
         &self,
