@@ -54,7 +54,7 @@ use op_db::{
 };
 
 use super::{
-    esc, internal_error, lookup, not_connected_page, page_shell_at, private_no_store,
+    esc, internal_error, lookup_wp, not_connected_page, page_shell_at, private_no_store,
     wp_detail_toolbar, WriteCtx,
 };
 use crate::health::AppState;
@@ -752,7 +752,7 @@ async fn tab_page(
         return not_connected_page("Work package", "this page").into_response();
     };
     let wp_repo = op_db::WorkPackageRepository::new(pool.clone());
-    let wp = match lookup(wp_repo.find_by_id(id).await, "Work package", id) {
+    let wp = match lookup_wp(wp_repo.find_by_id(id).await) {
         Ok(wp) => wp,
         Err(resp) => return resp,
     };

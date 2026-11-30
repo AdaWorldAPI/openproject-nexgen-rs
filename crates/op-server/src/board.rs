@@ -699,10 +699,18 @@ fn sort_by_text<T>(items: &mut [T], ascending: bool, key: impl Fn(&T) -> String)
 /// A store fault hides the link and is logged; the page still renders.
 async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -> String {
     let (may_edit, may_delete) = wp_edit_delete_rights(store, ctx, id, "detail toolbar").await;
+    // "Create child" opens the new form for this work package's project, so it is offered
+    // exactly when that form would open: a signed-in caller who may add work packages there.
+    let may_add_child = match store.find_wp(id).await {
+        Ok(Some(wp)) => rail_may_add(store, ctx, wp.project_id).await,
+        _ => false,
+    };
     let edit_href = format!("/work_packages/{id}/edit");
     let delete_href = format!("/work_packages/{id}/delete");
+    let child_href = format!("/work_packages/new?parent_id={id}");
     toolbar(&[
         may_edit.then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
+        may_add_child.then_some(("+ Create child", child_href.as_str(), "new-link")),
         may_delete.then_some(("Delete", delete_href.as_str(), "delete-link")),
     ])
 }
@@ -935,12 +943,10 @@ pub async fn work_package_detail(
     };
 
     // `Ok(None)` is 404; a database error is 500 (never collapsed into "not found").
-    let wp = match lookup(
+    let wp = match lookup_wp(
         op_db::WorkPackageRepository::new(pool.clone())
             .find_by_id(id)
             .await,
-        "Work package",
-        id,
     ) {
         Ok(wp) => wp,
         Err(resp) => return resp,
@@ -1384,6 +1390,34 @@ fn lookup<T, E: std::fmt::Display>(
             &format!("{what} not found"),
             &format!("{what} #{id} not found."),
         )),
+        Err(e) => Err(internal_error(e)),
+    }
+}
+
+/// OpenProject's flash for a page that does not exist (`notice_file_not_found`,
+/// `config/locales/en.yml:5646`), shown when a work package id names nothing.
+const NOTICE_FILE_NOT_FOUND: &str =
+    "The page you were trying to access doesn't exist or has been removed.";
+
+/// The 404 page for a work package id that names nothing.
+fn work_package_not_found() -> Response {
+    status_page(
+        StatusCode::NOT_FOUND,
+        "Work package not found",
+        NOTICE_FILE_NOT_FOUND,
+    )
+}
+
+/// [`lookup`] for a work package: `Ok(None)` is the 404 page above, `Err(_)` is 500. Shared by the
+/// detail page and its tabs so an unknown id answers the same way everywhere.
+#[expect(
+    clippy::result_large_err,
+    reason = "the Err is the ready-to-send error page, returned straight to the handler"
+)]
+fn lookup_wp<T, E: std::fmt::Display>(r: Result<Option<T>, E>) -> Result<T, Response> {
+    match r {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => Err(work_package_not_found()),
         Err(e) => Err(internal_error(e)),
     }
 }
@@ -1881,6 +1915,32 @@ async fn new_form_core<S: WpStore>(
     if !matches!(caller, mutation::Caller::Actor { .. }) {
         return forbidden(SIGN_IN_TO_EDIT);
     }
+    // `?parent_id=` opens the form for a child (`po:full_work_package_create.rb:55-56`): the
+    // project is the parent's, the parent travels as a hidden field, and the dates start as the
+    // parent's (the boundary applies them on create when the form leaves them blank).
+    let parent = match query
+        .get("parent_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => {
+            let Ok(parent_id) = raw.parse::<i64>() else {
+                return work_package_not_found();
+            };
+            match store.find_wp(parent_id).await {
+                Ok(Some(row)) => Some(ParentPrefill {
+                    id: row.id,
+                    project_id: row.project_id,
+                    subject: row.subject,
+                    start_date: row.start_date,
+                    due_date: row.due_date,
+                }),
+                Ok(None) => return work_package_not_found(),
+                Err(e) => return internal_error(e),
+            }
+        }
+    };
     let fixed = match query
         .get("project_id")
         .map(|s| s.trim())
@@ -1898,6 +1958,8 @@ async fn new_form_core<S: WpStore>(
             }
         },
     };
+    // A child is created in its parent's project, whatever `project_id` says.
+    let fixed = parent.as_ref().map(|p| p.project_id).or(fixed);
     if let Some(project_id) = fixed {
         // Unknown, archived and foreign projects all answer the same 403, as `create` does.
         let page_store = PageStore(store);
@@ -1919,11 +1981,18 @@ async fn new_form_core<S: WpStore>(
         None => (write_guard::new_cookie_value(), true),
     };
     let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
-    let fragment = render_wp_new(fixed, projects, &options, &token);
+    let fragment = render_wp_new(fixed, parent.as_ref(), projects, &options, &token);
+    let parent_line = parent.as_ref().map_or_else(String::new, |p| {
+        format!(
+            "<p class=\"parent-breadcrumb\">Parent: <a href=\"/work_packages/{id}\">#{id} {subject}</a></p>",
+            id = p.id,
+            subject = esc(&p.subject),
+        )
+    });
     let mut resp = Html(page_shell_at(
         "/",
         "New work package",
-        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+        &format!("{BREADCRUMB}<main>{parent_line}{fragment}</main>"),
     ))
     .into_response();
     resp.headers_mut()
@@ -1953,9 +2022,19 @@ fn select_options<T>(rows: &[T], f: impl Fn(&T) -> (i64, String)) -> Vec<SelectO
         .collect()
 }
 
+/// What the new form takes from the parent when it is opened with `?parent_id=`.
+struct ParentPrefill {
+    id: i64,
+    project_id: i64,
+    subject: String,
+    start_date: Option<chrono::NaiveDate>,
+    due_date: Option<chrono::NaiveDate>,
+}
+
 /// Render the new-work-package form fragment (pure — no DB access).
 fn render_wp_new(
     fixed_project: Option<i64>,
+    parent: Option<&ParentPrefill>,
     projects: &[ProjectRow],
     options: &EditOptions,
     csrf_token: &str,
@@ -1987,6 +2066,30 @@ fn render_wp_new(
             },
         },
     });
+    let parent_col = RenderColumn::new(
+        "parent_id".to_string(),
+        caption_for("parent"),
+        kind_for("parent_id", &class),
+    );
+    if let Some(p) = parent {
+        fields.push(FormFieldSource {
+            column: &parent_col,
+            css_classes: "",
+            hint: "",
+            data: InputData::Hidden {
+                value: p.id.to_string(),
+            },
+        });
+    }
+    let date_value = |name: &str| {
+        parent
+            .and_then(|p| match name {
+                "start_date" => p.start_date,
+                _ => p.due_date,
+            })
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_default()
+    };
     let text = |required| InputData::Text {
         value: String::new(),
         required,
@@ -2018,7 +2121,7 @@ fn render_wp_new(
                 false,
             ),
             "start_date" | "due_date" => InputData::Date {
-                value: String::new(),
+                value: date_value(name),
                 required: false,
             },
             "estimated_hours" => InputData::Number {
@@ -2141,12 +2244,15 @@ fn validation_lines(v: &op_core::error::ValidationErrors) -> Vec<String> {
 /// HTTP 422 for a refused create; nothing was saved.
 fn create_unprocessable(form: &HashMap<String, String>, lines: &[String]) -> Response {
     // The way back keeps the submitted project, so a form opened for a project reopens for it.
-    let back = match form
-        .get("project_id")
-        .and_then(|p| p.trim().parse::<i64>().ok())
-    {
-        Some(id) => format!("/work_packages/new?project_id={id}"),
-        None => "/work_packages/new".to_string(),
+    let back = match (
+        form.get("parent_id")
+            .and_then(|p| p.trim().parse::<i64>().ok()),
+        form.get("project_id")
+            .and_then(|p| p.trim().parse::<i64>().ok()),
+    ) {
+        (Some(parent), _) => format!("/work_packages/new?parent_id={parent}"),
+        (None, Some(id)) => format!("/work_packages/new?project_id={id}"),
+        (None, None) => "/work_packages/new".to_string(),
     };
     let items: String = lines
         .iter()
@@ -2185,8 +2291,53 @@ fn parse_wp_create(form: &HashMap<String, String>) -> Result<WorkPackageParams, 
         estimated_hours: parse_field(form, "estimated_hours", "a number", |s| {
             s.parse::<f64>().ok().filter(|h| h.is_finite())
         })?,
+        parent_id: parse_field(form, "parent_id", "a whole number", int)?,
         ..WorkPackageParams::default()
     })
+}
+
+// ── Short URLs ───────────────────────────────────────────────────────
+
+/// The `Location` of OpenProject's short URL redirect (`config/routes.rb:73-77`): `/wp/<rest>`
+/// goes to `/work_packages/<rest>`, the path escaped as `URI::RFC2396_Parser#escape` does, and a
+/// trailing alphanumeric `.format` (Rails splits it off the wildcard) is kept on the target.
+fn wp_short_target(rest: &str) -> String {
+    let (path, format) = match rest.rsplit_once('.') {
+        Some((p, f)) if !f.contains('/') && !f.is_empty() => (p, Some(f)),
+        _ => (rest, None),
+    };
+    let mut target = String::from("/work_packages/");
+    for b in path.bytes() {
+        let keep = b.is_ascii_alphanumeric() || b"-_.!~*'();/?:@&=+$,[]".contains(&b);
+        if keep {
+            target.push(char::from(b));
+        } else {
+            target.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if let Some(f) = format.filter(|f| f.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        target.push('.');
+        target.push_str(f);
+    }
+    target
+}
+
+/// A permanent redirect, as a Rails `redirect(...)` route answers (301).
+fn moved_permanently(location: &str) -> Response {
+    match HeaderValue::from_str(location) {
+        Ok(v) => (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, v)]).into_response(),
+        Err(_) => work_package_not_found(),
+    }
+}
+
+/// GET `/wp/*rest` — OpenProject's work package short URL.
+pub async fn wp_short_url(Path(rest): Path<String>) -> Response {
+    moved_permanently(&wp_short_target(&rest))
+}
+
+/// GET `/wp` and `/wp/` — the short URL's root goes to the list (`config/routes.rb:72`).
+pub async fn wp_short_url_root() -> Response {
+    moved_permanently("/work_packages")
 }
 
 // ── Work package delete ──────────────────────────────────────────────
@@ -7573,5 +7724,218 @@ mod write_path_tests {
             html.contains("href=\"/work_packages/new?project_id=10\""),
             "{html}"
         );
+    }
+
+    // ── row 6: unknown work package id ───────────────────────────────
+
+    /// An id that names nothing is a 404 carrying OpenProject's `notice_file_not_found` text, and
+    /// a database failure stays a 500: the detail page and its tabs both decide through this.
+    #[tokio::test]
+    async fn an_unknown_work_package_id_is_a_404_with_openprojects_notice() {
+        let found: Result<Option<i32>, StoreError> = Ok(Some(7));
+        assert_eq!(lookup_wp(found).ok(), Some(7));
+        let none: Result<Option<i32>, StoreError> = Ok(None);
+        let resp = lookup_wp(none).unwrap_err();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let html = body(resp).await;
+        assert!(html.contains(&esc(NOTICE_FILE_NOT_FOUND)), "{html}");
+        let err: Result<Option<i32>, StoreError> = Err(StoreError("x".into()));
+        assert_eq!(
+            lookup_wp(err).unwrap_err().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    // ── row 29: create new child ─────────────────────────────────────
+
+    fn parent_row() -> op_db::work_packages::WorkPackageRow {
+        let mut row = wp();
+        row.id = 101;
+        row.subject = "Parent <b>subject".into();
+        row.start_date = chrono::NaiveDate::from_ymd_opt(2026, 3, 2);
+        row.due_date = chrono::NaiveDate::from_ymd_opt(2026, 3, 6);
+        row
+    }
+
+    fn child_query(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    /// `?parent_id=` fixes the project to the parent's (a stray `project_id` loses), carries the
+    /// parent as a hidden field, shows the "Parent" line and starts the dates as the parent's.
+    #[tokio::test]
+    async fn the_child_form_is_prefilled_from_its_parent() {
+        let mut fake = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        fake.wp = Ok(Some(parent_row()));
+        let (who, none) = (alice(), HeaderMap::new());
+        let query = child_query(&[("parent_id", "101"), ("project_id", "20")]);
+        let resp = new_form_core(&fake, &ctx(Some(&who), &none, false), &query, &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = body(resp).await;
+        assert!(
+            html.contains(
+                "Parent: <a href=\"/work_packages/101\">#101 Parent &lt;b&gt;subject</a>"
+            ),
+            "{html}"
+        );
+        let hidden = |name: &str, value: &str| {
+            let at = html.find(&format!("name=\"{name}\"")).unwrap_or(0);
+            html[at..]
+                .chars()
+                .take(120)
+                .collect::<String>()
+                .contains(&format!("value=\"{value}\""))
+        };
+        assert!(html.contains("name=\"parent_id\""), "{html}");
+        assert!(hidden("parent_id", "101"), "{html}");
+        assert!(hidden("project_id", "10"), "parent's project wins: {html}");
+        assert!(html.contains("value=\"2026-03-02\""), "start date: {html}");
+        assert!(html.contains("value=\"2026-03-06\""), "due date: {html}");
+        // The ordinary form carries none of it.
+        let plain = new_form_core(
+            &fake,
+            &ctx(Some(&who), &none, false),
+            &child_query(&[("project_id", "10")]),
+            &[],
+        )
+        .await;
+        let plain = body(plain).await;
+        assert!(
+            !plain.contains("parent_id") && !plain.contains("Parent:"),
+            "{plain}"
+        );
+    }
+
+    /// A parent that does not exist, or is not a number, is a 404 and no form; a caller without
+    /// add rights in the parent's project gets the same 403 as the plain form.
+    #[tokio::test]
+    async fn the_child_form_refuses_a_missing_parent_and_a_foreign_project() {
+        let (who, none) = (alice(), HeaderMap::new());
+        let cx = ctx(Some(&who), &none, false);
+        let mut gone = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        gone.wp = Ok(None);
+        for raw in ["101", "abc"] {
+            let r = new_form_core(&gone, &cx, &child_query(&[("parent_id", raw)]), &[]).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{raw}");
+        }
+        let mut foreign = Fake::new().member_of(OTHER_PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        foreign.wp = Ok(Some(parent_row()));
+        let r = new_form_core(&foreign, &cx, &child_query(&[("parent_id", "101")]), &[]).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// The "+ Create child" link is on the work package page exactly when the child form opens.
+    #[tokio::test]
+    async fn the_create_child_link_follows_the_add_permission() {
+        let alice = alice();
+        let none = HeaderMap::new();
+        let adder = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let editor = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let mut broken = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        broken.wp = Err(StoreError("connection reset".into()));
+        let cases: [(&str, &Fake, Option<&Who>, bool); 4] = [
+            ("may add", &adder, Some(&alice), true),
+            ("may only edit", &editor, Some(&alice), false),
+            ("signed out", &adder, None, false),
+            ("store fault", &broken, Some(&alice), false),
+        ];
+        let mut shown_any = false;
+        for (label, store, who, expect) in cases {
+            let cx = ctx(who, &none, false);
+            let query = child_query(&[("parent_id", "101")]);
+            let opens = new_form_core(store, &cx, &query, &[]).await.status() == StatusCode::OK;
+            let bar = wp_detail_toolbar(store, &cx, 101).await;
+            let shown = bar.contains("href=\"/work_packages/new?parent_id=101\"")
+                && bar.contains("+ Create child");
+            assert_eq!(shown, expect, "{label}: {bar}");
+            if label != "store fault" {
+                assert_eq!(shown, opens, "{label}: link and form disagree");
+            }
+            shown_any |= shown;
+        }
+        assert!(shown_any, "shown to someone, or this proves nothing");
+    }
+
+    /// The create POST hands the hidden `parent_id` to the boundary; an unreadable one is a 422
+    /// before anything is written, and the way back from a refusal keeps the parent.
+    #[tokio::test]
+    async fn the_create_post_passes_parent_id_through() {
+        // Setting a parent needs `manage_subtasks` besides `add_work_packages` (the boundary's
+        // `parent` rule, unchanged here); without it the create is refused and nothing is stored.
+        let refused = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let fake =
+            Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES, "manage_subtasks"]);
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let cx = ctx(Some(&who), &headers, false);
+        let form = create_form(
+            &c,
+            &[
+                ("project_id", "10"),
+                ("subject", "child"),
+                ("parent_id", "101"),
+            ],
+        );
+        let resp = create_core(&PageStore(&fake), &cx, &form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        let inserts = fake.inserts.lock().unwrap();
+        assert_eq!(inserts.len(), 1);
+        assert_eq!(inserts[0].parent_id, Some(101));
+        drop(inserts);
+
+        let resp = create_core(&PageStore(&refused), &cx, &form).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(refused.inserts.lock().unwrap().is_empty(), "nothing stored");
+
+        let bad = create_form(
+            &c,
+            &[("project_id", "10"), ("subject", "x"), ("parent_id", "abc")],
+        );
+        let resp = create_core(&PageStore(&fake), &cx, &bad).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = body(resp).await;
+        assert!(
+            html.contains("href=\"/work_packages/new?project_id=10\""),
+            "{html}"
+        );
+        assert_eq!(fake.inserts.lock().unwrap().len(), 1, "nothing written");
+    }
+
+    /// A refused child create links back to the child form, not to the bare project form.
+    #[tokio::test]
+    async fn a_refused_child_create_links_back_to_the_child_form() {
+        let fake = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let form = create_form(
+            &c,
+            &[
+                ("project_id", "10"),
+                ("parent_id", "101"),
+                ("due_date", "soon"),
+            ],
+        );
+        let resp = create_core(&PageStore(&fake), &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = body(resp).await;
+        assert!(
+            html.contains("href=\"/work_packages/new?parent_id=101\""),
+            "{html}"
+        );
+    }
+
+    // ── row 34: short URL ────────────────────────────────────────────
+
+    #[test]
+    fn the_short_url_target_is_escaped_and_keeps_an_alphanumeric_format() {
+        assert_eq!(wp_short_target("12"), "/work_packages/12");
+        assert_eq!(wp_short_target("12.json"), "/work_packages/12.json");
+        assert_eq!(wp_short_target("12/activity"), "/work_packages/12/activity");
+        assert_eq!(wp_short_target("a b"), "/work_packages/a%20b");
+        // A non-alphanumeric "format" is dropped, as the Rails block drops it.
+        assert_eq!(wp_short_target("12.x-y"), "/work_packages/12");
     }
 }
