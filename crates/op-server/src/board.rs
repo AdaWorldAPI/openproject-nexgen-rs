@@ -8984,7 +8984,15 @@ mod write_path_tests {
         let (who, c) = (alice(), cookie());
         let headers = headers_with_cookie(&c);
         let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
-        let form = time_form(&c, "oidc:alice", &[("time_entry[hours]", "1:30")]);
+        // A posted `project_id` is ignored: the entry belongs to the work package's project.
+        let form = time_form(
+            &c,
+            "oidc:alice",
+            &[
+                ("time_entry[hours]", "1:30"),
+                ("time_entry[project_id]", &OTHER_PROJECT.to_string()),
+            ],
+        );
         let resp = time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(resp.headers()[header::LOCATION], "/work_packages/101");
@@ -9000,7 +9008,8 @@ mod write_path_tests {
                 spent_on: NaiveDate::from_ymd_opt(2026, 11, 27).unwrap(),
             }]
         );
-        // A blank comment is no comment; the caller's own id posted back is accepted.
+        // A blank comment is stored as `""` (Rails keeps the empty string), a missing one as
+        // NULL; the caller's own id posted back is accepted.
         let form = time_form(
             &c,
             "oidc:alice",
@@ -9008,7 +9017,12 @@ mod write_path_tests {
         );
         let resp = time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
-        assert_eq!(entries(&fake)[1].comments, None);
+        assert_eq!(entries(&fake)[1].comments, Some(String::new()));
+        let mut form = time_form(&c, "oidc:alice", &[]);
+        form.remove("time_entry[comments]");
+        let resp = time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(entries(&fake)[2].comments, None);
     }
 
     #[tokio::test]
@@ -9018,7 +9032,7 @@ mod write_path_tests {
         let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
         let long = "x".repeat(1_001);
         let edge = "x".repeat(1_000);
-        let cases: [(&str, (&str, &str), &str); 13] = [
+        let cases: [(&str, (&str, &str), &str); 17] = [
             (
                 "blank date",
                 ("time_entry[spent_on]", ""),
@@ -9059,9 +9073,31 @@ mod write_path_tests {
                 ("time_entry[hours]", "-1"),
                 "Hours is invalid.",
             ),
+            // The Float type reads `lots` as `0.0`, the service turns zero into nil.
             (
                 "hours not a number",
                 ("time_entry[hours]", "lots"),
+                "Hours can't be blank.",
+            ),
+            (
+                "hours a bare unit",
+                ("time_entry[hours]", "h"),
+                "Hours can't be blank.",
+            ),
+            (
+                "hours negative text",
+                ("time_entry[hours]", "-abc"),
+                "Hours can't be blank.",
+            ),
+            // A non-zero `to_f` prefix keeps its value; the numericality check says invalid.
+            (
+                "hours with a float prefix",
+                ("time_entry[hours]", "1.e5"),
+                "Hours is invalid.",
+            ),
+            (
+                "hours out of float range",
+                ("time_entry[hours]", "1e400"),
                 "Hours is invalid.",
             ),
             (
@@ -9225,6 +9261,18 @@ mod write_path_tests {
             ("inf", None),
             ("1.", None),
             ("2x", None),
+            // `Kernel.Float` reads `.5` and `1_000`, but not `1.e5`, `1e`, `1__0`; a float Ruby
+            // reads as infinite is refused.
+            (".5", Some(0.5)),
+            ("-.5", Some(-0.5)),
+            ("1e2", Some(100.0)),
+            ("1_000", Some(1000.0)),
+            ("1_0,5", Some(10.5)),
+            ("1.e5", None),
+            ("1e", None),
+            ("1__0", None),
+            ("_1", None),
+            ("1e400", None),
         ] {
             assert_eq!(h(text), want, "{text:?}");
         }

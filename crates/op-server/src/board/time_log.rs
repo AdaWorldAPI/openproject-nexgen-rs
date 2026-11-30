@@ -146,8 +146,15 @@ impl TimeStore for PgWpStore {
 ///   (`time_entries_controller.rb:227-230`, `CreateContract#user_allowed_to_add`,
 ///   `create_contract.rb:34-48`); otherwise 403.
 ///
-/// Gap: `log_own_time` is read from the member's project roles only. OpenProject also grants it
-/// on a single work package (`permissible_on: %i[work_package project]`, work package roles).
+/// Gaps:
+/// - `log_own_time` is read from the member's project roles only. OpenProject also grants it on
+///   a single work package (`permissible_on: %i[work_package project]`, work package roles).
+/// - Both permissions sit in the `costs` project module (`engine.rb:39`), so a project that has
+///   not enabled the module grants neither. The port reads no `enabled_modules` row here.
+/// - On the post, a work package the caller cannot see answers 404. OpenProject's `create` has
+///   no work package loader (`time_entries_controller.rb:34-41` loads only for `dialog`): the
+///   entity is validated by the contract, so the form is shown again with 400 "Logged for is
+///   invalid.".
 #[expect(
     clippy::result_large_err,
     reason = "the Err is the ready-to-send error page, returned straight to the handler"
@@ -192,6 +199,8 @@ struct Submitted {
     hours: String,
     activity_id: String,
     comments: String,
+    /// The `comments` key was in the post, even if empty.
+    comments_posted: bool,
 }
 
 impl Submitted {
@@ -202,13 +211,15 @@ impl Submitted {
             hours: get(F_HOURS),
             activity_id: get(F_ACTIVITY),
             comments: get(F_COMMENTS),
+            comments_posted: form.contains_key(F_COMMENTS),
         }
     }
 }
 
 /// `String#to_hours` (`lib/open_project/patches/string.rb:32-46`): `2`, `2.5`, `2,5`, `2h`,
-/// `2:30`, `2h30`, `30m`, `2h 30m`, then whatever `Kernel.Float` reads. `None` when the text is
-/// not a number of hours.
+/// `2:30`, `2h30`, `30m`, `2h 30m`, then whatever `Kernel.Float` reads (`.5`, `1_000`, `1e2`;
+/// not `1.`, `1.e5`). `None` when the text is not a number of hours, and for a value Ruby reads
+/// as infinite (`1e400`), which the port refuses.
 pub(super) fn to_hours(text: &str) -> Option<f64> {
     let s = text.trim();
     let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
@@ -257,16 +268,95 @@ pub(super) fn to_hours(text: &str) -> Option<f64> {
         let m = m.map_or(Some(0.0), |m| m.parse::<f64>().ok())?;
         return Some(h + m / 60.0);
     }
-    // `Kernel.Float(s, exception: false)`: digits, a sign and an exponent; never `inf`/`nan`.
+    // `Kernel.Float(s, exception: false)` after `tr!(",", ".")`: the whole text is one float
+    // literal, never `inf`/`nan`.
     let t = s.replace(',', ".");
-    let plausible = !t.is_empty()
-        && !t.ends_with('.')
-        && t.bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E'));
-    plausible
-        .then(|| t.parse::<f64>().ok())
+    let (end, literal) = ruby_float_prefix(&t);
+    (!literal.is_empty() && end == t.len())
+        .then(|| literal.parse::<f64>().ok())
         .flatten()
         .filter(|v| v.is_finite())
+}
+
+/// The longest prefix of `text` (after leading white space) that Ruby reads as a float, as
+/// `String#to_f` does, and the byte offset in `text` where it ends. The literal is
+/// `[+-]? (digits ('.' digits)? | '.' digits) ([eE] [+-]? digits)?` with `digits` being
+/// `\d+(_\d+)*`, returned without its underscores, so it parses with Rust's `f64`.
+///
+/// `Kernel#Float` accepts exactly the texts that are their own prefix: `.5` and `1_000` are
+/// floats, `1.`, `1.e5`, `1e` and `1__0` are not (checked against Ruby 3.3). A prefix that stops
+/// early (`1.e5` gives `1`) is what `to_f` reads. No hexadecimal: `"0x1A".to_f` is `0.0`
+/// (`Kernel#Float` reads it as 26; the port refuses it).
+fn ruby_float_prefix(text: &str) -> (usize, String) {
+    let b = text.as_bytes();
+    let mut i = b.iter().take_while(|c| c.is_ascii_whitespace()).count();
+    // A run of digits with single underscores between digits; the end offset, or none.
+    let digits = |mut at: usize| -> Option<usize> {
+        if !b.get(at).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        while let Some(&c) = b.get(at) {
+            if c.is_ascii_digit() {
+                at += 1;
+            } else if c == b'_' && b.get(at + 1).is_some_and(u8::is_ascii_digit) {
+                at += 2;
+            } else {
+                break;
+            }
+        }
+        Some(at)
+    };
+    let mut end;
+    if matches!(b.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    match digits(i) {
+        Some(e) => {
+            i = e;
+            end = i;
+            if b.get(i) == Some(&b'.') {
+                if let Some(e) = digits(i + 1) {
+                    i = e;
+                    end = i;
+                }
+            }
+        }
+        None if b.get(i) == Some(&b'.') => match digits(i + 1) {
+            Some(e) => {
+                i = e;
+                end = i;
+            }
+            None => return (0, String::new()),
+        },
+        None => return (0, String::new()),
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        if let Some(e) = digits(j) {
+            end = e;
+        }
+    }
+    let start = b.iter().take_while(|c| c.is_ascii_whitespace()).count();
+    (end, text[start..end].replace('_', ""))
+}
+
+/// Whether OpenProject reads `raw` as no hours at all rather than as an invalid number. When
+/// `to_hours` finds no number, `TimeEntry#hours=` hands the raw text to the Float attribute
+/// type (`ActiveModel::Type::Float#cast_value`): the exact words `Infinity`, `-Infinity` and
+/// `NaN` become those values, any other text becomes its `String#to_f`, which is `0.0` for
+/// `lots`. `SetAttributesService#set_default_hours` (`set_attributes_service.rb:77-79`) then
+/// turns a zero into nil, and the presence validation says "can't be blank". Text with a
+/// non-zero prefix (`1.e5`) keeps that value, and the numericality validation, which reads the
+/// raw text, says "is invalid".
+fn hours_read_as_blank(raw: &str) -> bool {
+    if matches!(raw, "Infinity" | "-Infinity" | "NaN") {
+        return false;
+    }
+    let (_, literal) = ruby_float_prefix(raw);
+    literal.parse::<f64>().map_or(true, |v| v == 0.0)
 }
 
 /// The checks of OpenProject's create path that the port's tables can express, in its words
@@ -282,6 +372,14 @@ pub(super) fn to_hours(text: &str) -> Option<f64> {
 ///   `time_entries.activity_id` is `NOT NULL`, so a blank activity is refused here.
 /// - `comments` at most 1000 characters (`time_entry.rb:64-66`).
 /// - `user_id`, when posted, is the caller: logging for another user (`log_time`) is not ported.
+///
+/// - `spent_on` takes ISO dates only (`2026-11-27`). OpenProject's date cast also reads the
+///   other texts `Date._parse` understands.
+/// - `activity_id`: `find_active_by_project` reads the base rows and the project's own rows
+///   with `active = true`. Legacy per-project override rows (`project_id` and `parent_id` set)
+///   are not resolved: an inactive override does not hide its active parent, and an active
+///   override is listed beside its parent instead of replacing it.
+/// - Hours read by `Kernel#Float` as hexadecimal (`0x1A` is 26 in Ruby) are not accepted.
 ///
 /// Gap, not checked: the instance limits (`time_entries_max_hours_per_entry` and `_per_day`,
 /// non-working days, working hours, past months) and custom fields, which the port has no
@@ -317,6 +415,10 @@ fn validate(
         None
     } else {
         match to_hours(hours_text) {
+            None if hours_read_as_blank(&sub.hours) => {
+                errors.push("Hours can't be blank.".to_string());
+                None
+            }
             None => {
                 errors.push("Hours is invalid.".to_string());
                 None
@@ -350,7 +452,9 @@ fn validate(
                 spent_on,
                 hours,
                 activity_id,
-                comments: (!sub.comments.is_empty()).then(|| sub.comments.clone()),
+                // A posted blank comment is stored as `""`, a missing key as NULL (Rails keeps
+                // the empty string; the contract only checks the length).
+                comments: sub.comments_posted.then(|| sub.comments.clone()),
             })
         }
         _ => Err(errors),
@@ -470,7 +574,7 @@ pub async fn time_entry_form(
 }
 
 /// Core of [`time_entry_form`], generic over the store. `today` is the date the form starts on
-/// (`prefill_time_entry_from_params`, `time_entries_controller.rs:181-183`).
+/// (`prefill_time_entry_from_params`, `time_entries_controller.rb:181-183`).
 ///
 /// Gap: OpenProject reads "today" in the user's time zone; this is the UTC date.
 pub(super) async fn form_core<S: WpStore + TimeStore>(
