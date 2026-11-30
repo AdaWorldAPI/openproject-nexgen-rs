@@ -121,6 +121,7 @@ fn region_concept(name: &str) -> &'static str {
 /// `op-codegen-pipeline::nav_harvest::harvest_menu_klickweg` (ruff #71's
 /// menu-DSL arm) — see the module docs above for why the mirror stays baked
 /// rather than a live harvest call.
+#[cfg(test)]
 #[must_use]
 pub fn left_menu_html() -> String {
     left_menu_html_at("")
