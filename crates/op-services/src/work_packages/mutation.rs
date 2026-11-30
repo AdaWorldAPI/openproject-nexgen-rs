@@ -580,6 +580,10 @@ pub async fn create_in<S: CreationStore>(
     // not enable is `type_id: inclusion`. On a create `type_context_changed?` is always true (the
     // type and the project are both new, `base_contract.rb:737-739`). A defaulted type is the
     // project's first enabled type, so it passes by construction and is not asked again.
+    // Known gap: Ruby skips this rule for a type id that does not exist (`!type_inexistent?`,
+    // `base_contract.rb:737-739`) and reports `type: does_not_exist` from `validate_type_exists`
+    // instead, which is not evaluated here (`not_evaluated_validators()`). For such an id the
+    // port reports `type_id: inclusion`; both are refusals with nothing inserted.
     let type_not_enabled = match params.type_id {
         Some(t) => !store.type_enabled(project_id, t).await?,
         None => false,

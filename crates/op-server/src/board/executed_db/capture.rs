@@ -316,6 +316,12 @@ pub trait RecWrite {
         dto: op_db::UpdateWorkPackageDto,
         post_update: Option<&str>,
     ) -> Result<op_db::work_packages::WorkPackageRow, MutationError>;
+    async fn rec_delete_then(
+        &self,
+        caller: &Caller,
+        id: i64,
+        post_delete: Option<&str>,
+    ) -> Result<(), MutationError>;
 }
 
 impl RecWrite for PgMutationStore {
@@ -344,6 +350,24 @@ impl RecWrite for PgMutationStore {
         });
         let r = self.update_then(caller, id, dto, post_update).await;
         call("update_then", inputs, outcome(&r));
+        r
+    }
+
+    async fn rec_delete_then(
+        &self,
+        caller: &Caller,
+        id: i64,
+        post_delete: Option<&str>,
+    ) -> Result<(), MutationError> {
+        let inputs = json!({
+            "caller": format!("{caller:?}"), "id": id, "post_delete": post_delete,
+        });
+        let r = self.delete_then(caller, id, post_delete).await;
+        let out = match &r {
+            Ok(()) => json!({"ok": true}),
+            Err(e) => json!({"err": format!("{e:?}")}),
+        };
+        call("delete_then", inputs, out);
         r
     }
 }

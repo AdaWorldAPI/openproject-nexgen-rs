@@ -28,7 +28,7 @@
       "runtime_evidence": "none (no runtime gate attached)",
       "runtime_verdict": "NotExecuted",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 12120..12154 (line 333): CALLS_RESOLVED op_contracts::work_packages::admission::admit_create -> op_contracts::work_packages::admission::user_allowed_to_add"
+        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 12410..12444 (line 336): CALLS_RESOLVED op_contracts::work_packages::admission::admit_create -> op_contracts::work_packages::admission::user_allowed_to_add"
       },
       "structural_verdict": "NotComparable (ruby: DSL registration of a validator; rust: no registration step; admit_create calls the function)"
     },
@@ -55,7 +55,7 @@
       "runtime_evidence": "none (no runtime gate attached)",
       "runtime_verdict": "NotExecuted",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 12120..12154 (line 333): CALLS_RESOLVED op_contracts::work_packages::admission::admit_create -> op_contracts::work_packages::admission::user_allowed_to_add"
+        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 12410..12444 (line 336): CALLS_RESOLVED op_contracts::work_packages::admission::admit_create -> op_contracts::work_packages::admission::user_allowed_to_add"
       },
       "structural_verdict": "Agreement"
     },
@@ -151,7 +151,7 @@
                 "root": "Target"
               },
               {
-                "fnv64": "c5953aebfc57a9d7",
+                "fnv64": "96bcde949a28a969",
                 "path": "crates/op-contracts/src/work_packages/admission.rs",
                 "root": "Target"
               }
@@ -213,7 +213,7 @@
       "runtime_evidence": "none (no runtime gate attached)",
       "runtime_verdict": "NotExecuted",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 9254..9287 (line 261): MAY_DISPATCH op_contracts::work_packages::admission::user_allowed_to_add -> op_contracts::base::UserContext::allowed_in_project"
+        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 9544..9577 (line 264): MAY_DISPATCH op_contracts::work_packages::admission::user_allowed_to_add -> op_contracts::base::UserContext::allowed_in_project"
       },
       "structural_verdict": "Agreement"
     },
@@ -240,7 +240,7 @@
       "runtime_evidence": "none (no runtime gate attached)",
       "runtime_verdict": "NotExecuted",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 9305..9338 (line 262): MAY_DISPATCH op_contracts::work_packages::admission::user_allowed_to_add -> op_contracts::base::UserContext::allowed_in_any_project"
+        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 9595..9628 (line 265): MAY_DISPATCH op_contracts::work_packages::admission::user_allowed_to_add -> op_contracts::base::UserContext::allowed_in_any_project"
       },
       "structural_verdict": "Agreement"
     },
@@ -267,7 +267,7 @@
       "runtime_evidence": "none (no runtime gate attached)",
       "runtime_verdict": "NotExecuted",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 9169..9184 (line 257): MAY_DISPATCH op_contracts::work_packages::admission::user_allowed_to_add -> op_contracts::base::UserContext::is_admin"
+        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 9459..9474 (line 260): MAY_DISPATCH op_contracts::work_packages::admission::user_allowed_to_add -> op_contracts::base::UserContext::is_admin"
       },
       "structural_verdict": "CharonOnly"
     },
@@ -287,7 +287,7 @@
       "residual": {
         "attempts": [],
         "evidence": [],
-        "locator": "ruby -; rust crates/op-contracts/src/work_packages/admission.rs bytes 12681..12720 (line 349)",
+        "locator": "ruby -; rust crates/op-contracts/src/work_packages/admission.rs bytes 12971..13010 (line 352)",
         "owner_stage": "ContractHarvest",
         "proposed_remedy": {
           "claim_change": "Slag(RubySideNotHarvested) -> Agreement if the lowered body is 'condition AND permission' and admit_create -> is_writable stays CALLS_RESOLVED",
@@ -311,7 +311,7 @@
       "runtime_evidence": "none (no runtime gate attached)",
       "runtime_verdict": "NotExecuted",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 12681..12720 (line 349): CALLS_RESOLVED op_contracts::work_packages::admission::admit_create -> op_contracts::work_packages::admission::is_writable"
+        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 12971..13010 (line 352): CALLS_RESOLVED op_contracts::work_packages::admission::admit_create -> op_contracts::work_packages::admission::is_writable"
       },
       "structural_verdict": "Slag(RubySideNotHarvested)"
     },
@@ -338,7 +338,7 @@
       "runtime_evidence": "EXECUTED 1 compared, 0 mismatches (ore_slag schedule_manually differential: op_services CreateWorkPackageService::admit vs contract trace errors[schedule_manually] = cannot_be_automatically_scheduled; 6 CreateContract records, Ruby fires on [\"leaf_automatic\"], Rust on [\"leaf_automatic\"]; separate from the 350)",
       "runtime_verdict": "ExecutedAgreement",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 12289..12333 (line 339): CALLS_RESOLVED op_contracts::work_packages::admission::admit_create -> op_contracts::work_packages::admission::validate_has_predecessors_or_children"
+        "span": "crates/op-contracts/src/work_packages/admission.rs bytes 12579..12623 (line 342): CALLS_RESOLVED op_contracts::work_packages::admission::admit_create -> op_contracts::work_packages::admission::validate_has_predecessors_or_children"
       },
       "structural_verdict": "Agreement"
     },
@@ -543,7 +543,7 @@
                 "root": "Target"
               },
               {
-                "fnv64": "c5953aebfc57a9d7",
+                "fnv64": "96bcde949a28a969",
                 "path": "crates/op-contracts/src/work_packages/admission.rs",
                 "root": "Target"
               }
@@ -647,7 +647,7 @@
                 "root": "Target"
               },
               {
-                "fnv64": "c5953aebfc57a9d7",
+                "fnv64": "96bcde949a28a969",
                 "path": "crates/op-contracts/src/work_packages/admission.rs",
                 "root": "Target"
               }
@@ -751,7 +751,7 @@
                 "root": "Target"
               },
               {
-                "fnv64": "c5953aebfc57a9d7",
+                "fnv64": "96bcde949a28a969",
                 "path": "crates/op-contracts/src/work_packages/admission.rs",
                 "root": "Target"
               }
@@ -855,7 +855,7 @@
                 "root": "Target"
               },
               {
-                "fnv64": "c5953aebfc57a9d7",
+                "fnv64": "96bcde949a28a969",
                 "path": "crates/op-contracts/src/work_packages/admission.rs",
                 "root": "Target"
               }
@@ -959,7 +959,7 @@
                 "root": "Target"
               },
               {
-                "fnv64": "c5953aebfc57a9d7",
+                "fnv64": "96bcde949a28a969",
                 "path": "crates/op-contracts/src/work_packages/admission.rs",
                 "root": "Target"
               }
@@ -1063,7 +1063,7 @@
                 "root": "Target"
               },
               {
-                "fnv64": "c5953aebfc57a9d7",
+                "fnv64": "96bcde949a28a969",
                 "path": "crates/op-contracts/src/work_packages/admission.rs",
                 "root": "Target"
               }
@@ -1167,7 +1167,7 @@
                 "root": "Target"
               },
               {
-                "fnv64": "c5953aebfc57a9d7",
+                "fnv64": "96bcde949a28a969",
                 "path": "crates/op-contracts/src/work_packages/admission.rs",
                 "root": "Target"
               }
@@ -1271,7 +1271,7 @@
                 "root": "Target"
               },
               {
-                "fnv64": "c5953aebfc57a9d7",
+                "fnv64": "96bcde949a28a969",
                 "path": "crates/op-contracts/src/work_packages/admission.rs",
                 "root": "Target"
               }

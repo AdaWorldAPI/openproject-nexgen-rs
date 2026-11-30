@@ -167,7 +167,10 @@ pub fn guard_facts(attr: &str) -> Vec<&'static str> {
     v
 }
 
-/// The create contract's rules that are NOT evaluated by [`admit_create`].
+/// The create contract's rules that nothing on the create path evaluates: neither
+/// [`admit_create`] nor the mutation boundary (`op_services::work_packages::mutation`).
+/// `user_allowed_to_add` is absent because `admit_create` evaluates it; `validate_enabled_type`
+/// is absent because `mutation::create_in` evaluates it (not `CreateWorkPackageService::call`).
 pub fn not_evaluated_validators() -> &'static [&'static str] {
     table::NOT_EVALUATED_VALIDATORS
 }
