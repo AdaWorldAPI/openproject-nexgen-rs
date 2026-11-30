@@ -7164,8 +7164,8 @@ mod write_path_tests {
         assignable_versions: Vec<i64>,
         assignable_users: Vec<i64>,
         categories: Vec<i64>,
-        /// Whether reading those lists fails.
-        lists_fail: bool,
+        /// Which of those lists fail to read: "versions", "people" or "categories".
+        lists_fail: Vec<&'static str>,
         /// (login, work package id) pairs that watch.
         watchers: Mutex<HashSet<(String, i64)>>,
         /// Whether every type is a milestone type.
@@ -7190,7 +7190,7 @@ mod write_path_tests {
                 assignable_versions: Vec::new(),
                 assignable_users: Vec::new(),
                 categories: Vec::new(),
-                lists_fail: false,
+                lists_fail: Vec::new(),
                 watchers: Mutex::new(HashSet::new()),
                 milestone: false,
             }
@@ -7334,19 +7334,19 @@ mod write_path_tests {
             Ok(())
         }
         async fn assignable_version_ids(&self, _project_id: i64) -> Result<Vec<i64>, String> {
-            if self.0.lists_fail {
+            if self.0.lists_fail.contains(&"versions") {
                 return Err("versions unreadable".into());
             }
             Ok(self.0.assignable_versions.clone())
         }
         async fn assignable_user_ids(&self, _project_id: i64) -> Result<Vec<i64>, String> {
-            if self.0.lists_fail {
+            if self.0.lists_fail.contains(&"people") {
                 return Err("people unreadable".into());
             }
             Ok(self.0.assignable_users.clone())
         }
         async fn category_ids(&self, _project_id: i64) -> Result<Vec<i64>, String> {
-            if self.0.lists_fail {
+            if self.0.lists_fail.contains(&"categories") {
                 return Err("categories unreadable".into());
             }
             Ok(self.0.categories.clone())
@@ -9754,16 +9754,19 @@ mod write_path_tests {
         assert_eq!(location(&resp), "/work_packages/500?copy_dropped=parent");
     }
 
-    /// A fault reading the lists the carried attributes are checked against is a 500 and writes
-    /// nothing: an attribute is never dropped, or carried, on a guess.
+    /// A fault reading any one of the lists the carried attributes are checked against is a 500
+    /// and writes nothing: an attribute is never dropped, or carried, on a guess. Each list is
+    /// failed alone, so none can hide behind another's error.
     #[tokio::test]
-    async fn a_fault_reading_the_assignable_lists_writes_nothing() {
-        let mut fake = carrier();
-        fake.lists_fail = true;
-        let (resp, row) = duplicate_on(&fake).await;
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(row.is_none());
-        assert!(fake.relations.lock().unwrap().is_empty());
+    async fn a_fault_reading_an_assignable_list_writes_nothing() {
+        for list in ["versions", "people", "categories"] {
+            let mut fake = carrier();
+            fake.lists_fail = vec![list];
+            let (resp, row) = duplicate_on(&fake).await;
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{list}");
+            assert!(row.is_none(), "{list}: wrote");
+            assert!(fake.relations.lock().unwrap().is_empty(), "{list}: related");
+        }
     }
 
     /// The notice on the detail page reads only the four attribute names a duplicate can drop.
