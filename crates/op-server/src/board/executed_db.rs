@@ -4009,11 +4009,15 @@ async fn delete_step(pool: &PgPool, verify: &PgPool, t: &mut Tally) {
         .map(|j| j.data_id)
         .collect();
     assert_eq!(data_ids.len(), 1, "D has its creation journal");
+    let d_attachments = attachment_ids(&verify, d).await;
+    let e_attachments = attachment_ids(&verify, e).await;
+    assert_eq!((d_attachments.len(), e_attachments.len()), (1, 1));
     let frozen = (
         row_json(&verify, d).await,
         journal_state(&verify, d).await,
         dependent_state(&verify, d).await,
         data_rows(&verify, &data_ids).await,
+        attachment_journals(&verify, &d_attachments).await,
     );
     assert!(frozen.0.is_some(), "D is committed");
     assert_eq!(
@@ -4022,10 +4026,12 @@ async fn delete_step(pool: &PgPool, verify: &PgPool, t: &mut Tally) {
             frozen.2.relations.len(),
             frozen.2.time_entries.len(),
             frozen.2.attachments.len(),
-            frozen.3
+            frozen.3,
+            frozen.4.len()
         ),
-        (1, 2, 1, 1, 1),
-        "D has a watcher, two relations, a time entry, an attachment and a journal data row"
+        (1, 2, 1, 1, 1, 1),
+        "D has a watcher, two relations, a time entry, an attachment with a journal, and a \
+         journal data row"
     );
     let bystanders = (
         journal_state(&verify, e).await,
@@ -4042,10 +4048,11 @@ async fn delete_step(pool: &PgPool, verify: &PgPool, t: &mut Tally) {
             journal_state(&verify, d).await,
             dependent_state(&verify, d).await,
             data_rows(&verify, &data_ids).await,
+            attachment_journals(&verify, &d_attachments).await,
         ),
         frozen,
         "a failure after the DELETE leaves D, its journals, data rows, watcher, relations, time \
-         entry and attachment untouched"
+         entry, attachment and attachment journal untouched"
     );
     t.rows += 4;
     store
@@ -4071,6 +4078,10 @@ async fn delete_step(pool: &PgPool, verify: &PgPool, t: &mut Tally) {
     );
     assert!(gone.time_entries.is_empty(), "D's time entry is deleted");
     assert!(gone.attachments.is_empty(), "D's attachment is destroyed");
+    assert!(
+        attachment_journals(&verify, &d_attachments).await.is_empty(),
+        "and the attachment's journals with it (`Attachment` is `acts_as_journalized`)"
+    );
     assert_eq!(
         (
             journal_state(&verify, e).await,
@@ -4098,7 +4109,27 @@ async fn delete_step(pool: &PgPool, verify: &PgPool, t: &mut Tally) {
         2,
         "a watcher and an attachment of another type with D's id survive"
     );
-    t.rows += 9;
+    assert_eq!(
+        count(
+            &verify,
+            &format!(
+                "SELECT (SELECT count(*) FROM journals WHERE journable_type = 'Project' \
+                         AND journable_id = {d}) \
+                      + (SELECT count(*) FROM relations WHERE from_id = {e} AND to_id = {f}) \
+                      + (SELECT count(*) FROM attachments WHERE container_type = 'WorkPackage' \
+                         AND container_id = {e})"
+            )
+        )
+        .await,
+        3,
+        "a `Project` journal with D's id, the relation E to F and E's own attachment survive"
+    );
+    assert_eq!(
+        attachment_journals(&verify, &e_attachments).await.len(),
+        1,
+        "E's attachment keeps its journal"
+    );
+    t.rows += 14;
     capture::end_step(&verify, 15, "a delete is one unit of work").await;
     t.steps += 1;
 }
@@ -4151,6 +4182,30 @@ async fn dependent_state(verify: &PgPool, id: i64) -> DependentState {
     }
 }
 
+/// The ids of the attachments of work package `id`.
+async fn attachment_ids(verify: &PgPool, id: i64) -> Vec<i64> {
+    sqlx::query_scalar(
+        "SELECT id FROM attachments WHERE container_type = 'WorkPackage' AND container_id = $1 \
+         ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(verify)
+    .await
+    .expect("attachment ids")
+}
+
+/// The `Attachment` journals of attachments `ids`, as JSON text.
+async fn attachment_journals(verify: &PgPool, ids: &[i64]) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT row_to_json(j)::text FROM journals j \
+         WHERE journable_type = 'Attachment' AND journable_id = ANY($1) ORDER BY id",
+    )
+    .bind(ids)
+    .fetch_all(verify)
+    .await
+    .expect("attachment journals")
+}
+
 /// How many of the `work_package_journals` rows `ids` still exist.
 async fn data_rows(verify: &PgPool, ids: &[i64]) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM work_package_journals WHERE id = ANY($1)")
@@ -4161,13 +4216,13 @@ async fn data_rows(verify: &PgPool, ids: &[i64]) -> i64 {
 }
 
 /// Give work package `d` a relation in each direction (`e` follows `d`, `d` follows `f`), a time
-/// entry, an attachment, and put the same on `e` or under another `*_type` as decoys that a delete
-/// of `d` must not touch.
+/// entry, an attachment with a journal, and put the same on `e` (plus an `e` to `f` relation) or
+/// under another `*_type` as decoys that a delete of `d` must not touch.
 async fn seed_delete_dependents(pool: &PgPool, d: i64, e: i64, f: i64) {
     let statements = [
         format!(
             "INSERT INTO relations (from_id, to_id, relation_type, lag) VALUES \
-             ({e}, {d}, 'follows', 0), ({d}, {f}, 'follows', 0)"
+             ({e}, {d}, 'follows', 0), ({d}, {f}, 'follows', 0), ({e}, {f}, 'follows', 0)"
         ),
         format!(
             "INSERT INTO time_entries (project_id, user_id, work_package_id, hours, activity_id, \
@@ -4179,7 +4234,22 @@ async fn seed_delete_dependents(pool: &PgPool, d: i64, e: i64, f: i64) {
             "INSERT INTO attachments (container_id, container_type, filename, disk_filename, \
                                       author_id) VALUES \
              ({d}, 'WorkPackage', 'd.txt', 'd.disk', {USER_A}), \
-             ({d}, 'Project', 'p.txt', 'p.disk', {USER_A})"
+             ({d}, 'Project', 'p.txt', 'p.disk', {USER_A}), \
+             ({e}, 'WorkPackage', 'e.txt', 'e.disk', {USER_A})"
+        ),
+        // One journal per WorkPackage attachment (`Attachment` is `acts_as_journalized`; the data
+        // row table `attachment_journals` is not in this schema), and a `Project` journal that
+        // carries D's id.
+        format!(
+            "INSERT INTO journals (journable_type, journable_id, user_id, version, data_type, \
+                                   data_id) \
+             SELECT 'Attachment', id, {USER_A}, 1, 'Journal::AttachmentJournal', 0 \
+             FROM attachments WHERE container_type = 'WorkPackage' AND container_id IN ({d}, {e})"
+        ),
+        format!(
+            "INSERT INTO journals (journable_type, journable_id, user_id, version, data_type, \
+                                   data_id) VALUES \
+             ('Project', {d}, {USER_A}, 1, 'Journal::ProjectJournal', 0)"
         ),
         format!(
             "INSERT INTO watchers (watchable_type, watchable_id, user_id) VALUES \

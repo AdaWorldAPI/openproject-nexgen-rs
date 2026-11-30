@@ -1919,16 +1919,28 @@ impl PgCreateScope {
     /// - the relations in both directions: `has_many :relations, dependent: :destroy`, scoped by
     ///   `of_work_package` to `from_id` or `to_id` (`app/models/work_packages/relations.rb:36-41`);
     /// - the time entries logged on it: `has_many :time_entries, dependent: :delete_all`
-    ///   (`app/models/work_package.rb:68`). `DeleteService` never asks for another action: the
-    ///   "ask before destruction" cleanup (`nullify`, `reassign`) is the controller's, and its
-    ///   default is `destroy` (`app/models/work_package/ask_before_destruction.rb:46`);
-    /// - the attachment rows: `acts_as_attachable` declares
+    ///   (`app/models/work_package.rb:68`). This follows the service / API v3 path: the delete is
+    ///   unconditional there (`WorkPackages::DeleteContract` checks only `delete_work_packages`,
+    ///   and API v3 DELETE goes through `Endpoints::Delete` to `DeleteService`). The HTML UI's
+    ///   nullify / reassign prompt is not ported: `bulk_controller.rb:101-106` passes
+    ///   `params[:to_do]` to the cleanup, which returns false when it is absent
+    ///   (`time_entries_cleaner.rb:43`, so the controller redirects to the reassign form), and
+    ///   otherwise handles `destroy`, `nullify` and `reassign` (`time_entries_cleaner.rb:40-57`).
+    ///   OpenProject keys time entries by `entity_type = 'WorkPackage'` and `entity_id`
+    ///   (`time_entries_cleaner.rb:60`); this schema has only `work_package_id`
+    ///   (`0001_init.sql:414`). The SQL is equivalent here and must change if the schema moves to
+    ///   `entity_*`;
+    /// - the attachments: `acts_as_attachable` declares
     ///   `has_many :attachments, as: :container, dependent: :destroy`
-    ///   (`lib_static/plugins/acts_as_attachable/lib/acts_as_attachable.rb:50-52`).
+    ///   (`lib_static/plugins/acts_as_attachable/lib/acts_as_attachable.rb:50-52`). An attachment
+    ///   is itself `acts_as_journalized` (`app/models/attachment.rb:68`), so its journals go with
+    ///   it. Their data rows are `Journal::AttachmentJournal`, a table this schema lacks.
     ///
     /// Not here: the descendants (delete slice 3), the rescheduling of successors and the update of
     /// ancestors (`delete_service.rb:50-54`), the notifications (`delete_service.rb:136-140`) and
-    /// the rows of tables this schema lacks (custom values, file links, meeting items, labelings).
+    /// the rows of tables this schema lacks (custom values, file links, meeting items, labelings,
+    /// `cost_entries` with `dependent: :delete_all` at
+    /// `modules/costs/app/models/work_packages/costs.rb:34`, attachment journal data).
     async fn delete_dependents(&self, id: Id) -> Result<(), MutationError> {
         let mut tx = self.tx.lock().await;
         for sql in [
@@ -1940,6 +1952,9 @@ impl PgCreateScope {
             "DELETE FROM watchers WHERE watchable_type = 'WorkPackage' AND watchable_id = $1",
             "DELETE FROM relations WHERE from_id = $1 OR to_id = $1",
             "DELETE FROM time_entries WHERE work_package_id = $1",
+            "DELETE FROM journals WHERE journable_type = 'Attachment' AND journable_id IN ( \
+                 SELECT id FROM attachments \
+                 WHERE container_type = 'WorkPackage' AND container_id = $1)",
             "DELETE FROM attachments WHERE container_type = 'WorkPackage' AND container_id = $1",
         ] {
             sqlx::query(sql)
