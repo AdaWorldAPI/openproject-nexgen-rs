@@ -58,6 +58,7 @@ use super::{
     wp_detail_toolbar, WriteCtx,
 };
 use crate::health::AppState;
+use crate::i18n;
 use crate::signin::Who;
 use crate::write_guard::PgWpStore;
 
@@ -78,9 +79,9 @@ impl Tab {
 
     fn label(self) -> &'static str {
         match self {
-            Tab::Overview => "Overview",
-            Tab::Activity => "Activity",
-            Tab::Relations => "Relations",
+            Tab::Overview => i18n::t("label_overview"),
+            Tab::Activity => i18n::t("label_activity"),
+            Tab::Relations => i18n::t("activerecord.models.relation"),
         }
     }
 
@@ -144,25 +145,54 @@ fn named(map: &HashMap<i64, String>, id: i64) -> Option<String> {
 fn sentence(label: &str, old: Option<String>, new: Option<String>) -> String {
     let label = format!("<strong>{}</strong>", esc(label));
     match (old, new) {
-        (None, None) => format!("{label} deleted"),
-        (Some(old), None) => format!("{label} deleted (<strike><i>{}</i></strike>)", esc(&old)),
-        (None, Some(new)) => format!("{label} set to <i>{}</i>", esc(&new)),
-        (Some(old), Some(new)) => format!(
-            "{label} changed from <i>{}</i> to <i>{}</i>",
-            esc(&old),
-            esc(&new)
+        (None, None) => i18n::interp(
+            i18n::t("text_journal_deleted_no_detail"),
+            &[("label", &label)],
+        ),
+        (Some(old), None) => i18n::interp(
+            i18n::t("text_journal_deleted"),
+            &[
+                ("label", &label),
+                ("old", &format!("<strike><i>{}</i></strike>", esc(&old))),
+            ],
+        ),
+        (None, Some(new)) => i18n::interp(
+            i18n::t("text_journal_set_to"),
+            &[
+                ("label", &label),
+                ("value", &format!("<i>{}</i>", esc(&new))),
+            ],
+        ),
+        (Some(old), Some(new)) => i18n::interp(
+            i18n::t("text_journal_changed_plain"),
+            &[
+                ("label", &label),
+                ("old", &format!("<i>{}</i>", esc(&old))),
+                ("linebreak", ""),
+                ("new", &format!("<i>{}</i>", esc(&new))),
+            ],
         ),
     }
 }
 
 /// `Diff` formatter (description): the label with a changed/set/deleted verb;
 /// OpenProject appends a "Details" link to a diff view this port has no page for.
+/// `en.yml` has no bare "set" / "changed" sentence (its diff sentences carry the
+/// link), so English keeps the port's words and German says "aktualisiert"
+/// (`text_journal_changed_no_detail`) for both.
 fn text_sentence(label: &str, old: bool, new: bool) -> String {
     let label = format!("<strong>{}</strong>", esc(label));
+    let args = [("label", label.as_str())];
     match (old, new) {
-        (_, false) => format!("{label} deleted"),
-        (false, true) => format!("{label} set"),
-        (true, true) => format!("{label} changed"),
+        (_, false) => i18n::interp(i18n::t("text_journal_deleted_no_detail"), &args),
+        (false, true) => i18n::interp(
+            i18n::tl("text_journal_changed_no_detail", "%{label} set"),
+            &args,
+        ),
+        (true, true) => i18n::interp(
+            i18n::tl("text_journal_changed_no_detail", "%{label} changed"),
+            &args,
+        ),
     }
 }
 
@@ -217,108 +247,134 @@ pub fn change_sentences(
     let mut out = Vec::new();
     diff(
         &mut out,
-        "Subject",
+        i18n::t("attributes.subject"),
         Some(prev.subject.clone()),
         Some(cur.subject.clone()),
         Some,
     );
     diff(
         &mut out,
-        "Type",
+        i18n::t("attributes.type"),
         Some(prev.type_id),
         Some(cur.type_id),
         |i| named(&n.types, i),
     );
     diff(
         &mut out,
-        "Status",
+        i18n::t("attributes.status"),
         Some(prev.status_id),
         Some(cur.status_id),
         |i| named(&n.status, i),
     );
     diff(
         &mut out,
-        "Priority",
+        i18n::t("attributes.priority"),
         Some(prev.priority_id),
         Some(cur.priority_id),
         |i| named(&n.priority, i),
     );
     diff(
         &mut out,
-        "Assignee",
+        i18n::t("attributes.assigned_to"),
         prev.assigned_to_id,
         cur.assigned_to_id,
         |i| named(&n.user, i),
     );
     diff(
         &mut out,
-        "Accountable",
+        i18n::t("attributes.responsible"),
         prev.responsible_id,
         cur.responsible_id,
         |i| named(&n.user, i),
     );
     diff(
         &mut out,
-        "Project",
+        i18n::t("attributes.project"),
         Some(prev.project_id),
         Some(cur.project_id),
         |i| named(&n.project, i),
     );
-    diff(&mut out, "Parent", prev.parent_id, cur.parent_id, |i| {
-        named(&n.parent, i)
-    });
     diff(
         &mut out,
-        "Category",
+        i18n::t("activerecord.attributes.work_package.parent"),
+        prev.parent_id,
+        cur.parent_id,
+        |i| named(&n.parent, i),
+    );
+    diff(
+        &mut out,
+        i18n::t("attributes.category"),
         prev.category_id,
         cur.category_id,
         |i| named(&n.category, i),
     );
-    diff(&mut out, "Version", prev.version_id, cur.version_id, |i| {
-        named(&n.version, i)
-    });
     diff(
         &mut out,
-        "Start date",
+        i18n::t("attributes.version"),
+        prev.version_id,
+        cur.version_id,
+        |i| named(&n.version, i),
+    );
+    diff(
+        &mut out,
+        i18n::t("attributes.start_date"),
         prev.start_date,
         cur.start_date,
         |d| Some(d.to_string()),
     );
-    diff(&mut out, "Finish date", prev.due_date, cur.due_date, |d| {
-        Some(d.to_string())
-    });
-    diff(&mut out, "Duration", prev.duration, cur.duration, |d| {
-        Some(format!("{d} day{}", if d == 1 { "" } else { "s" }))
-    });
-    diff_hours(&mut out, "Work", prev.estimated_hours, cur.estimated_hours);
+    diff(
+        &mut out,
+        i18n::t("attributes.due_date"),
+        prev.due_date,
+        cur.due_date,
+        |d| Some(d.to_string()),
+    );
+    diff(
+        &mut out,
+        i18n::t("activerecord.attributes.work_package.duration"),
+        prev.duration,
+        cur.duration,
+        |d| {
+            Some(i18n::interp(
+                i18n::tn("datetime.distance_in_words.x_days", i64::from(d)),
+                &[("count", &d.to_string())],
+            ))
+        },
+    );
     diff_hours(
         &mut out,
-        "Total work",
+        i18n::t("attributes.estimated_hours"),
+        prev.estimated_hours,
+        cur.estimated_hours,
+    );
+    diff_hours(
+        &mut out,
+        i18n::t("attributes.derived_estimated_hours"),
         prev.derived_estimated_hours,
         cur.derived_estimated_hours,
     );
     diff_hours(
         &mut out,
-        "Remaining work",
+        i18n::t("activerecord.attributes.work_package.remaining_hours"),
         prev.remaining_hours,
         cur.remaining_hours,
     );
     diff_hours(
         &mut out,
-        "Total remaining work",
+        i18n::t("activerecord.attributes.work_package.derived_remaining_hours"),
         prev.derived_remaining_hours,
         cur.derived_remaining_hours,
     );
     diff(
         &mut out,
-        "% Complete",
+        i18n::t("activerecord.attributes.work_package.done_ratio"),
         prev.done_ratio,
         cur.done_ratio,
         percent,
     );
     diff(
         &mut out,
-        "Total % complete",
+        i18n::t("activerecord.attributes.work_package.derived_done_ratio"),
         prev.derived_done_ratio,
         cur.derived_done_ratio,
         percent,
@@ -328,7 +384,7 @@ pub fn change_sentences(
     let (old_d, new_d) = (text(&prev.description), text(&cur.description));
     if old_d != new_d {
         out.push(text_sentence(
-            "Description",
+            i18n::t("attributes.description"),
             old_d.is_some(),
             new_d.is_some(),
         ));
@@ -339,25 +395,32 @@ pub fn change_sentences(
     // Automatic"); the value is not italicised.
     if prev.schedule_manually != cur.schedule_manually {
         let mode = if cur.schedule_manually.unwrap_or(false) {
-            "Manual"
+            i18n::t("scheduling.manual")
         } else {
-            "Automatic"
+            i18n::t("scheduling.automatic")
         };
-        out.push(format!("<strong>Scheduling mode</strong> set to {mode}"));
+        out.push(format!(
+            "<strong>{}</strong> {mode}",
+            esc(i18n::t("work_packages.datepicker_modal.mode.title"))
+        ));
     }
     // `IgnoreNonWorkingDays`: label `include_non_working_days.title` ("Working
     // days"); the new value is `.true` / `.false`, rendered as "set to".
     if prev.ignore_non_working_days != cur.ignore_non_working_days {
         let value = if cur.ignore_non_working_days {
-            "include non-working days"
+            i18n::t("activerecord.attributes.work_package.include_non_working_days.true")
         } else {
-            "working days only"
+            i18n::t("activerecord.attributes.work_package.include_non_working_days.false")
         };
-        out.push(sentence("Working days", None, Some(value.to_string())));
+        out.push(sentence(
+            i18n::t("activerecord.attributes.work_package.include_non_working_days.title"),
+            None,
+            Some(value.to_string()),
+        ));
     }
     diff(
         &mut out,
-        "Author",
+        i18n::t("attributes.author"),
         Some(prev.author_id),
         Some(cur.author_id),
         |i| named(&n.user, i),
@@ -440,16 +503,20 @@ pub fn render_activity(entries: &[ActivityEntry], cut: Option<(i64, i64)>) -> St
     };
     if entries.is_empty() {
         return format!(
-            "<section class=\"wp-activity\">{note}<p class=\"empty\">No activity to display</p></section>"
+            "<section class=\"wp-activity\">{note}<p class=\"empty\">{}</p></section>",
+            esc(i18n::t(
+                "activities.work_packages.activity_tab.no_results_title_text"
+            ))
         );
     }
     let mut out = format!("<section class=\"wp-activity\">{note}<ol class=\"journals\">");
     for e in entries {
         // OpenProject's anchor is `activity-{version - 1}` (`JournalRow::anchor`).
         out.push_str(&format!(
-            "<li class=\"journal\" id=\"activity-{}\" data-version=\"{}\"><h3>Version {} · {} · {}</h3>",
+            "<li class=\"journal\" id=\"activity-{}\" data-version=\"{}\"><h3>{} {} · {} · {}</h3>",
             e.version - 1,
             e.version,
+            esc(i18n::t("label_version")),
             e.version,
             esc(&e.author),
             esc(&e.when)
@@ -489,17 +556,50 @@ pub fn render_activity(entries: &[ActivityEntry], cut: Option<(i64, i64)>) -> St
 /// "duplicated by", blocks "blocks", blocked "blocked by", includes "includes",
 /// partof "part of", requires "requires", required "required by".
 const RELATION_TYPES: [(&str, &str); 11] = [
-    ("relates", "Related to"),
-    ("follows", "Predecessors (before)"),
-    ("precedes", "Successors (after)"),
-    ("duplicates", "Duplicates"),
-    ("duplicated", "Duplicated by"),
-    ("blocks", "Blocks"),
-    ("blocked", "Blocked by"),
-    ("includes", "Includes"),
-    ("partof", "Part of"),
-    ("requires", "Requires"),
-    ("required", "Required by"),
+    (
+        "relates",
+        "work_package_relations_tab.relations.label_relates_plural",
+    ),
+    (
+        "follows",
+        "work_package_relations_tab.relations.label_follows_plural",
+    ),
+    (
+        "precedes",
+        "work_package_relations_tab.relations.label_precedes_plural",
+    ),
+    (
+        "duplicates",
+        "work_package_relations_tab.relations.label_duplicates_plural",
+    ),
+    (
+        "duplicated",
+        "work_package_relations_tab.relations.label_duplicated_plural",
+    ),
+    (
+        "blocks",
+        "work_package_relations_tab.relations.label_blocks_plural",
+    ),
+    (
+        "blocked",
+        "work_package_relations_tab.relations.label_blocked_plural",
+    ),
+    (
+        "includes",
+        "work_package_relations_tab.relations.label_includes_plural",
+    ),
+    (
+        "partof",
+        "work_package_relations_tab.relations.label_partof_plural",
+    ),
+    (
+        "requires",
+        "work_package_relations_tab.relations.label_requires_plural",
+    ),
+    (
+        "required",
+        "work_package_relations_tab.relations.label_required_plural",
+    ),
 ];
 
 /// Rank and title of the hierarchy groups, after the relation types
@@ -567,7 +667,7 @@ pub fn group_relations(
             continue;
         };
         let (rank, label) = match RELATION_TYPES.iter().position(|(t, _)| *t == kind) {
-            Some(i) => (i, RELATION_TYPES[i].1.to_string()),
+            Some(i) => (i, i18n::tu(RELATION_TYPES[i].1)),
             None => (CHILD_RANK + 1, kind.to_string()),
         };
         let has_lag = matches!(kind, "follows" | "precedes");
@@ -591,10 +691,18 @@ pub fn group_relations(
         description: None,
     };
     if let Some(p) = &parent {
-        add(PARENT_RANK, "Parent".to_string(), hier(p));
+        add(
+            PARENT_RANK,
+            i18n::tu("work_package_relations_tab.relations.label_parent_plural"),
+            hier(p),
+        );
     }
     for c in children {
-        add(CHILD_RANK, "Children".to_string(), hier(c));
+        add(
+            CHILD_RANK,
+            i18n::tu("work_package_relations_tab.relations.label_child_plural"),
+            hier(c),
+        );
     }
     groups.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     groups
@@ -609,15 +717,26 @@ pub fn group_relations(
 /// `Lag: N days` / `Lag: 1 day` (`relation_component.rb:125-126`,
 /// `work_package_relations_tab.lag.subject`, `datetime.distance_in_words.x_days`).
 fn lag_text(lag: i32) -> String {
-    format!("Lag: {lag} day{}", if lag == 1 { "" } else { "s" })
+    format!(
+        "{}: {}",
+        i18n::t("work_package_relations_tab.lag.subject"),
+        i18n::interp(
+            i18n::tn("datetime.distance_in_words.x_days", i64::from(lag)),
+            &[("count", &lag.to_string())],
+        )
+    )
 }
 
 /// The relations tab body: one heading per group, each related work package a
 /// link `#id subject` to its page.
 pub fn render_relations(groups: &[RelationGroup]) -> String {
     if groups.is_empty() {
-        return "<section class=\"wp-relations\"><p class=\"empty\">No relations</p></section>"
-            .to_string();
+        return format!(
+            "<section class=\"wp-relations\"><p class=\"empty\">{}</p></section>",
+            esc(i18n::t(
+                "work_package_relations_tab.index.blankslate_heading"
+            ))
+        );
     }
     let mut out = String::from("<section class=\"wp-relations\">");
     for g in groups {
@@ -749,7 +868,8 @@ async fn tab_page(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Work package", "this page").into_response();
+        return not_connected_page(crate::i18n::t("label_work_package"), "this page")
+            .into_response();
     };
     let wp_repo = op_db::WorkPackageRepository::new(pool.clone());
     let wp = match lookup_wp(wp_repo.find_by_id(id).await) {
@@ -822,7 +942,8 @@ async fn tab_page(
         Html(page_shell_at(
             "/",
             &format!(
-                "Work package #{id} — {} — {}",
+                "{} #{id} — {} — {}",
+                crate::i18n::t("label_work_package"),
                 esc(&wp.subject),
                 tab.label()
             ),
@@ -1212,6 +1333,118 @@ mod tests {
         ])
     }
 
+    /// Every German word was checked against `config/locales/crowdin/de.yml`.
+    #[test]
+    fn the_tabs_and_relation_groups_are_german_by_default() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        let html = tab_bar(5, Tab::Overview);
+        let (o, a, r) = (
+            html.find(">Übersicht<").unwrap(),
+            html.find(">Aktivität<").unwrap(),
+            html.find(">Beziehungen<").unwrap(),
+        );
+        assert!(o < a && a < r, "{html}");
+        let groups = group_relations(
+            1,
+            &[
+                rel(1, 1, 2, "blocks"),
+                rel(2, 3, 1, "blocks"),
+                rel(3, 1, 4, "relates"),
+            ],
+            &subjects(),
+            Some((40, "Epic".into())),
+            &[(60, "Kid".into())],
+        );
+        assert_eq!(
+            labels(&groups),
+            [
+                "Verwandt mit",
+                "Blockiert",
+                "Blockiert durch",
+                "Übergeordnetes Arbeitspaket",
+                "Unteraufgaben"
+            ]
+        );
+        assert!(render_relations(&[]).contains("Keine Beziehungen"));
+        assert!(render_activity(&[], None).contains("Keine Aktivität anzuzeigen"));
+        assert_eq!(lag_text(1), "Verzögerung: 1 Tag");
+        assert_eq!(lag_text(3), "Verzögerung: 3 Tage");
+    }
+
+    #[test]
+    fn journal_sentences_are_openproject_german_by_default() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        let v1 = data("Alt");
+        let mut v2 = data("Neu");
+        v2.status_id = 2;
+        v2.assigned_to_id = Some(7);
+        let entries = build_entries(
+            None,
+            &[journal(1, 7, None, v1), journal(2, 7, None, v2)],
+            &names(),
+        );
+        let changes = &entries[1].changes;
+        assert!(
+            changes.contains(
+                &"<strong>Thema</strong> geändert von <i>Alt</i> zu <i>Neu</i>".to_string()
+            ),
+            "{changes:?}"
+        );
+        assert!(
+            changes.contains(
+                &"<strong>Status</strong> geändert von <i>New</i> zu <i>In progress</i>"
+                    .to_string()
+            ),
+            "{changes:?}"
+        );
+        assert!(
+            changes.contains(
+                &"<strong>Zugewiesen an</strong> wurde auf <i>Ada Lovelace</i> gesetzt".to_string()
+            ),
+            "{changes:?}"
+        );
+        assert!(
+            render_activity(&entries, None).contains("<h3>Version 2 · Ada Lovelace"),
+            "version has the same word in German"
+        );
+        // A removed value and a cleared field, as `text_journal_deleted*` words them.
+        assert_eq!(
+            sentence("Thema", Some("x".into()), None),
+            "<strong>Thema</strong> <strike><i>x</i></strike> wurde gelöscht"
+        );
+        assert_eq!(
+            sentence("Thema", None, None),
+            "<strong>Thema</strong> aktualisiert"
+        );
+    }
+
+    /// With `en` the sentences are the old English ones, built from `en.yml`.
+    #[test]
+    fn english_journal_sentences_keep_their_old_words() {
+        let _g = i18n::use_locale(i18n::Locale::En);
+        assert_eq!(sentence("L", None, None), "<strong>L</strong> deleted");
+        assert_eq!(
+            sentence("L", Some("a".into()), None),
+            "<strong>L</strong> deleted (<strike><i>a</i></strike>)"
+        );
+        assert_eq!(
+            sentence("L", None, Some("b".into())),
+            "<strong>L</strong> set to <i>b</i>"
+        );
+        assert_eq!(
+            sentence("L", Some("a".into()), Some("b".into())),
+            "<strong>L</strong> changed from <i>a</i> to <i>b</i>"
+        );
+        assert_eq!(text_sentence("D", false, true), "<strong>D</strong> set");
+        assert_eq!(text_sentence("D", true, true), "<strong>D</strong> changed");
+        assert_eq!(
+            text_sentence("D", true, false),
+            "<strong>D</strong> deleted"
+        );
+        assert_eq!(lag_text(1), "Lag: 1 day");
+        assert_eq!(lag_text(2), "Lag: 2 days");
+    }
+
     fn labels(groups: &[RelationGroup]) -> Vec<&str> {
         groups.iter().map(|g| g.label.as_str()).collect()
     }
@@ -1272,7 +1505,7 @@ mod tests {
 
     #[test]
     fn group_titles_are_the_plural_labels_upcased() {
-        let titles: Vec<&str> = RELATION_TYPES.iter().map(|(_, t)| *t).collect();
+        let titles: Vec<String> = RELATION_TYPES.iter().map(|(_, k)| i18n::tu(k)).collect();
         assert_eq!(
             titles,
             [

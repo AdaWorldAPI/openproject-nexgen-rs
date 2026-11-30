@@ -38,6 +38,7 @@ use op_db::{
 };
 
 use crate::health::AppState;
+use crate::i18n;
 
 pub mod desk_views;
 pub mod time_log;
@@ -340,25 +341,29 @@ pub fn bases_bucket_roundtrip() -> bool {
 /// Human caption for a basis field name — mirrors the captions the
 /// hand-listed `RenderColumn` vecs used to carry verbatim.
 fn caption_for(name: &str) -> &'static str {
+    use crate::i18n::{t, tl};
     match name {
-        "subject" => "Subject",
-        "project" => "Project",
-        "status" | "status_id" => "Status",
-        "type" | "type_id" => "Type",
-        "priority" | "priority_id" => "Priority",
-        "author" => "Author",
-        "assignee" | "assigned_to_id" => "Assignee",
-        "start_date" => "Start date",
-        "due_date" => "Due date",
-        "estimated_hours" => "Estimated hours",
-        "done_ratio" => "% Done",
-        "description" => "Description",
-        "lock_version" => "Lock version",
-        "name" => "Name",
-        "identifier" => "Identifier",
-        "public" => "Public",
-        "active" => "Active",
-        "created_at" => "Created",
+        "subject" => t("attributes.subject"),
+        "project" => t("attributes.project"),
+        "status" | "status_id" => t("attributes.status"),
+        "type" | "type_id" => t("attributes.type"),
+        "priority" | "priority_id" => t("attributes.priority"),
+        "author" => t("attributes.author"),
+        "assignee" | "assigned_to_id" => t("attributes.assigned_to"),
+        "start_date" => t("attributes.start_date"),
+        // The port's English differs from `en.yml` ("Finish date", "Work",
+        // "% Complete", "Created on"); English keeps the port's word.
+        "due_date" => tl("attributes.due_date", "Due date"),
+        "estimated_hours" => tl("attributes.estimated_hours", "Estimated hours"),
+        "done_ratio" => tl("activerecord.attributes.work_package.done_ratio", "% Done"),
+        "description" => t("attributes.description"),
+        "lock_version" => t("attributes.lock_version"),
+        "name" => t("attributes.name"),
+        "identifier" => t("activerecord.attributes.project.identifier"),
+        "public" => t("attributes.public"),
+        "active" => t("attributes.active"),
+        "created_at" => tl("attributes.created_at", "Created"),
+        // No OpenProject key says "Work items" or "Field".
         "work_items" => "Work items",
         _ => "Field",
     }
@@ -447,13 +452,18 @@ struct OwnedRow {
     is_group_head: bool,
 }
 
+/// The board's title: the product name and OpenProject's word for a board.
+fn board_title() -> String {
+    format!("OpenProject RS — {}", i18n::t("boards.label_board"))
+}
+
 /// GET `/` — the kanban board.
 pub async fn board_page(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Html<String> {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("OpenProject RS — Board", "the board");
+        return not_connected_page(&board_title(), "the board");
     };
 
     let statuses = StatusRepository::new(pool.clone())
@@ -470,16 +480,20 @@ pub async fn board_page(
         .unwrap_or_default();
 
     let header = format!(
-        "<header><h1>OpenProject RS — Board</h1><p>{} work packages · {} projects · {} statuses</p></header>",
+        "<header><h1>{}</h1><p>{} {} · {} {} · {} {}</p></header>",
+        esc(&board_title()),
         wps.len(),
+        i18n::tl("label_work_package_plural", "work packages"),
         projects.len(),
+        i18n::tl("label_project_plural", "projects"),
         statuses.len(),
+        i18n::tl("label_status_plural", "statuses"),
     );
     let fragment = render_board(&statuses, &wps, &projects, sort_order(&query, "subject"));
 
     Html(page_shell_at(
         "/",
-        "OpenProject RS — Board",
+        &board_title(),
         &format!("{header}<main>{fragment}</main>"),
     ))
 }
@@ -596,7 +610,7 @@ fn render_board(
     let class_id = canonical_concept_id(&concept).unwrap_or(0);
 
     render_list(
-        "Work packages",
+        i18n::t("label_work_package_plural"),
         class_id,
         &concept,
         &inline_columns,
@@ -641,18 +655,42 @@ fn not_connected_page(title: &str, subject: &str) -> Html<String> {
 }
 
 /// A small breadcrumb back to the board, prepended above every detail page.
-const BREADCRUMB: &str = "<p class=\"breadcrumb\"><a href=\"/\">← Board</a></p>";
+fn breadcrumb() -> String {
+    format!(
+        "<p class=\"breadcrumb\"><a href=\"/\">{}</a></p>",
+        back_to_board()
+    )
+}
+
+/// `Edit work package #12` (`label_work_package_edit`, which takes the name).
+fn wp_edit_title(id: i64) -> String {
+    i18n::interp(
+        i18n::t("label_work_package_edit"),
+        &[("name", &format!("#{id}"))],
+    )
+}
+
+/// `Edit project #12` (the words of `permission_edit_project`).
+fn project_edit_title(id: i64) -> String {
+    format!("{} #{id}", i18n::t("permission_edit_project"))
+}
+
+/// The "← Board" back link text.
+fn back_to_board() -> String {
+    format!("← {}", esc(crate::i18n::t("boards.label_board")))
+}
 
 /// Breadcrumb, plus an "Edit" link to the render-bake `HtmlForm` edit route
 /// when the caller may edit the record. The link is shown exactly when the
 /// edit form would open (the same authorization), so it never leads to a 403.
 #[cfg(test)]
 fn detail_toolbar(edit_href: Option<&str>) -> String {
-    toolbar(&[edit_href.map(|h| ("✎ Edit", h, "edit-link"))])
+    let edit = format!("✎ {}", i18n::t("button_edit"));
+    toolbar(&[edit_href.map(|h| (edit.as_str(), h, "edit-link"))])
 }
 
 /// Breadcrumb plus each present `(label, href, class)` action link, in order.
-/// With no action present it is exactly [`BREADCRUMB`].
+/// With no action present it is exactly [`breadcrumb`].
 fn toolbar(actions: &[Option<(&str, &str, &str)>]) -> String {
     toolbar_with(actions, "")
 }
@@ -674,12 +712,18 @@ fn toolbar_with(actions: &[Option<(&str, &str, &str)>], extra: &str) -> String {
         })
         .collect();
     if !extra.is_empty() {
-        return format!("<div class=\"breadcrumb\"><a href=\"/\">← Board</a>{links}{extra}</div>");
+        return format!(
+            "<div class=\"breadcrumb\"><a href=\"/\">{}</a>{links}{extra}</div>",
+            back_to_board()
+        );
     }
     if links.is_empty() {
-        return BREADCRUMB.to_string();
+        return breadcrumb();
     }
-    format!("<p class=\"breadcrumb\"><a href=\"/\">← Board</a>{links}</p>")
+    format!(
+        "<p class=\"breadcrumb\"><a href=\"/\">{}</a>{links}</p>",
+        back_to_board()
+    )
 }
 
 /// The order a `?sort=<column>:asc|desc` query asks for on `column`
@@ -747,14 +791,34 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
         Some((form, fresh)) => (form, fresh),
         None => (String::new(), None),
     };
+    let edit_label = format!("✎ {}", i18n::t("button_edit"));
+    let child_label = format!(
+        "+ {}",
+        i18n::tl(
+            "work_package_relations_tab.relations.new_child",
+            "Create child"
+        )
+    );
     DetailToolbar {
         html: toolbar_with(
             &[
-                may_edit.then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
-                may_copy.then_some(("Duplicate", copy_href.as_str(), "duplicate-link")),
-                may_add_child.then_some(("+ Create child", child_href.as_str(), "new-link")),
-                may_log_time.then_some(("Log time", log_time_href.as_str(), "log-time-link")),
-                may_delete.then_some(("Delete", delete_href.as_str(), "delete-link")),
+                may_edit.then_some((edit_label.as_str(), edit_href.as_str(), "edit-link")),
+                may_copy.then_some((
+                    i18n::t("button_duplicate"),
+                    copy_href.as_str(),
+                    "duplicate-link",
+                )),
+                may_add_child.then_some((child_label.as_str(), child_href.as_str(), "new-link")),
+                may_log_time.then_some((
+                    i18n::t("button_add_time_entry"),
+                    log_time_href.as_str(),
+                    "log-time-link",
+                )),
+                may_delete.then_some((
+                    i18n::t("button_delete"),
+                    delete_href.as_str(),
+                    "delete-link",
+                )),
             ],
             &watch_form,
         ),
@@ -793,7 +857,7 @@ async fn authorize_watch<S: WpStore>(
 ) -> Result<String, Response> {
     let mutation::Caller::Actor { login } = write_guard::caller_of(ctx.who, ctx.allow_anonymous)
     else {
-        return Err(forbidden(SIGN_IN_TO_WATCH));
+        return Err(sign_in_required(SIGN_IN_TO_WATCH));
     };
     let wp = lookup_wp(store.find_wp(id).await)?;
     let active = store
@@ -805,7 +869,9 @@ async fn authorize_watch<S: WpStore>(
         .await
         .map_err(internal_error)?;
     if !write_guard::may(&principal, active, VIEW_WORK_PACKAGES) {
-        return Err(forbidden("You are not allowed to watch this work package."));
+        return Err(not_authorized(
+            "You are not allowed to watch this work package.",
+        ));
     }
     Ok(login)
 }
@@ -832,9 +898,9 @@ async fn watch_form<S: WpStore>(
     };
     let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
     let (action, label) = if watching {
-        ("unwatch", "Unwatch")
+        ("unwatch", i18n::t("button_unwatch"))
     } else {
-        ("watch", "Watch")
+        ("watch", i18n::t("button_watch"))
     };
     let form = format!(
         " · <form method=\"post\" action=\"/work_packages/{id}/{action}\" class=\"watch-form\">\
@@ -1018,14 +1084,14 @@ async fn rail_tools<S: WpStore>(
         if may_edit {
             tools.push(RailTool {
                 icon: "✏️",
-                label: "Edit",
+                label: i18n::t("button_edit"),
                 href: format!("/work_packages/{id}/edit"),
             });
         }
         if may_delete {
             tools.push(RailTool {
                 icon: "🗑️",
-                label: "Delete",
+                label: i18n::t("button_delete"),
                 href: format!("/work_packages/{id}/delete"),
             });
         }
@@ -1049,7 +1115,7 @@ async fn rail_tools<S: WpStore>(
         if may_add {
             tools.push(RailTool {
                 icon: "➕",
-                label: "New work package",
+                label: i18n::t("label_work_package_new"),
                 href,
             });
         }
@@ -1118,10 +1184,12 @@ fn project_toolbar(row: &ProjectRow, principal: Option<&Principal>, ctx: &WriteC
     );
     let edit_href = format!("/projects/{}/edit", row.id);
     let new_href = format!("/work_packages/new?project_id={}", row.id);
+    let edit_label = format!("✎ {}", i18n::t("button_edit"));
+    let new_label = format!("+ {}", i18n::t("label_work_package_new"));
     toolbar(&[
-        may(EDIT_PROJECT).then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
+        may(EDIT_PROJECT).then_some((edit_label.as_str(), edit_href.as_str(), "edit-link")),
         (signed_in && may(ADD_WORK_PACKAGES)).then_some((
-            "+ New work package",
+            new_label.as_str(),
             new_href.as_str(),
             "new-link",
         )),
@@ -1157,7 +1225,7 @@ pub async fn work_package_detail(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Work package", "this page").into_response();
+        return not_connected_page(i18n::t("label_work_package"), "this page").into_response();
     };
 
     // `Ok(None)` is 404; a database error is 500 (never collapsed into "not found").
@@ -1236,7 +1304,11 @@ pub async fn work_package_detail(
     let resp = private_no_store(
         Html(page_shell_at(
             "/",
-            &format!("Work package #{id} — {}", esc(&wp.subject)),
+            &format!(
+                "{} #{id} — {}",
+                i18n::t("label_work_package"),
+                esc(&wp.subject)
+            ),
             &format!(
                 "{}<main>{}{}{fragment}</main>",
                 toolbar.html,
@@ -1590,13 +1662,34 @@ fn forbidden(message: &str) -> Response {
     status_page(StatusCode::FORBIDDEN, "Forbidden", message)
 }
 
+/// The 403 for a caller who may not do what the page offers. English keeps the port's
+/// sentence (`legacy_en`); German is OpenProject's own refusal text
+/// (`notice_not_authorized`, what `render_403` shows).
+fn not_authorized(legacy_en: &'static str) -> Response {
+    forbidden(i18n::tl("notice_not_authorized", legacy_en))
+}
+
+/// The 403 for a signed-out caller who needs to sign in. English keeps the port's sentence;
+/// German is OpenProject's `label_please_login`.
+fn sign_in_required(legacy_en: &'static str) -> Response {
+    forbidden(i18n::tl("label_please_login", legacy_en))
+}
+
 /// Log a store failure and answer 500 without echoing the database error to the page.
 fn internal_error(e: impl std::fmt::Display) -> Response {
     tracing::error!("write path: store error: {e}");
+    // German is OpenProject's `notice_internal_server_error`, which names the application.
+    let message = i18n::interp(
+        i18n::tl(
+            "notice_internal_server_error",
+            "Something went wrong on the server.",
+        ),
+        &[("app_title", "OpenProject")],
+    );
     status_page(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Internal error",
-        "Something went wrong on the server.",
+        &message,
     )
 }
 
@@ -1615,7 +1708,11 @@ fn lookup<T, E: std::fmt::Display>(
         Ok(Some(v)) => Ok(v),
         Ok(None) => Err(status_page(
             StatusCode::NOT_FOUND,
-            &format!("{what} not found"),
+            &not_found_title(match what {
+                "Project" => i18n::t("label_project"),
+                "Work package" => i18n::t("label_work_package"),
+                other => other,
+            }),
             &format!("{what} #{id} not found."),
         )),
         Err(e) => Err(internal_error(e)),
@@ -1624,15 +1721,21 @@ fn lookup<T, E: std::fmt::Display>(
 
 /// OpenProject's flash for a page that does not exist (`notice_file_not_found`,
 /// `config/locales/en.yml:5646`), shown when a work package id names nothing.
-const NOTICE_FILE_NOT_FOUND: &str =
-    "The page you were trying to access doesn't exist or has been removed.";
+fn notice_file_not_found() -> &'static str {
+    i18n::t("notice_file_not_found")
+}
+
+/// `Work package not found` (`label_work_package` + `label_not_found`).
+fn not_found_title(what: &str) -> String {
+    format!("{what} {}", i18n::t("label_not_found"))
+}
 
 /// The 404 page for a work package id that names nothing.
 fn work_package_not_found() -> Response {
     status_page(
         StatusCode::NOT_FOUND,
-        "Work package not found",
-        NOTICE_FILE_NOT_FOUND,
+        &not_found_title(i18n::t("label_work_package")),
+        notice_file_not_found(),
     )
 }
 
@@ -1661,8 +1764,10 @@ const SIGN_IN_TO_EDIT: &str =
 /// fault 500 without the database error echoed. Nothing else reaches a page from the boundary.
 fn mutation_error_page(e: MutationError) -> Response {
     match e {
-        MutationError::Unauthenticated => forbidden(SIGN_IN_TO_EDIT),
-        MutationError::Forbidden => forbidden("You are not allowed to edit this work package."),
+        MutationError::Unauthenticated => sign_in_required(SIGN_IN_TO_EDIT),
+        MutationError::Forbidden => {
+            not_authorized("You are not allowed to edit this work package.")
+        }
         MutationError::NotFound => work_package_not_found(),
         MutationError::Invalid(v) => internal_error(format!("{v:?}")),
         MutationError::Unresolved(m) | MutationError::Conflict(m) | MutationError::Store(m) => {
@@ -1697,8 +1802,8 @@ async fn edit_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> R
     let fragment = render_wp_edit(&wp, &statuses, &types, &priorities, &users, &token);
     let mut resp = Html(page_shell_at(
         "/",
-        &format!("Edit work package #{id}"),
-        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+        &wp_edit_title(id),
+        &format!("{}<main>{fragment}</main>", breadcrumb()),
     ))
     .into_response();
     resp.headers_mut()
@@ -1773,7 +1878,7 @@ fn render_wp_edit(
         .collect();
 
     let action = format!("/work_packages/{}/edit", wp.id);
-    let legend = format!("Edit work package #{}", wp.id);
+    let legend = wp_edit_title(wp.id);
     let cancel_href = format!("/work_packages/{}", wp.id);
     let priority_value = wp.priority_id.map(|id| id.to_string()).unwrap_or_default();
     let assignee_value = wp
@@ -1910,8 +2015,8 @@ fn render_wp_edit(
         csrf_token,
         record_id: Some(wp.id as u64),
         legend: &legend,
-        submit_label: "Save",
-        cancel_label: "Cancel",
+        submit_label: i18n::t("button_save"),
+        cancel_label: i18n::t("button_cancel"),
         cancel_href: &cancel_href,
         fields,
     };
@@ -2100,7 +2205,7 @@ pub async fn work_package_new_form(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("New work package", "this page").into_response();
+        return not_connected_page(i18n::t("label_work_package_new"), "this page").into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -2137,7 +2242,7 @@ async fn new_form_core<S: WpStore>(
 ) -> Response {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
     if !matches!(caller, mutation::Caller::Actor { .. }) {
-        return forbidden(SIGN_IN_TO_EDIT);
+        return sign_in_required(SIGN_IN_TO_EDIT);
     }
     // `?parent_id=` opens the form for a child (`po:full_work_package_create.rb:55-56`): the
     // project is the parent's and the parent travels as a hidden field. The dates are NOT
@@ -2170,7 +2275,7 @@ async fn new_form_core<S: WpStore>(
                     return status_page(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "Parent refused",
-                        refusal.message(),
+                        &refusal.message(),
                     )
                 }
             }
@@ -2187,7 +2292,7 @@ async fn new_form_core<S: WpStore>(
             Err(_) => {
                 return status_page(
                     StatusCode::NOT_FOUND,
-                    "Project not found",
+                    &not_found_title(i18n::t("label_project")),
                     "No project has that id.",
                 );
             }
@@ -2206,7 +2311,7 @@ async fn new_form_core<S: WpStore>(
             (Err(e), _) | (_, Err(e)) => return internal_error(format!("{e:?}")),
         };
         if !allowed {
-            return forbidden(NOT_ALLOWED_TO_ADD);
+            return not_authorized(NOT_ALLOWED_TO_ADD);
         }
     }
 
@@ -2226,8 +2331,8 @@ async fn new_form_core<S: WpStore>(
     });
     let mut resp = Html(page_shell_at(
         "/",
-        "New work package",
-        &format!("{BREADCRUMB}<main>{parent_line}{fragment}</main>"),
+        i18n::t("label_work_package_new"),
+        &format!("{}<main>{parent_line}{fragment}</main>", breadcrumb()),
     ))
     .into_response();
     resp.headers_mut()
@@ -2333,8 +2438,8 @@ async fn authorize_copy<M: mutation::MutationStore + GrantStore>(
 
 fn copy_refusal_page(r: CopyRefusal) -> Response {
     match r {
-        CopyRefusal::SignedOut => forbidden(SIGN_IN_TO_EDIT),
-        CopyRefusal::Forbidden => forbidden(NOT_ALLOWED_TO_COPY),
+        CopyRefusal::SignedOut => sign_in_required(SIGN_IN_TO_EDIT),
+        CopyRefusal::Forbidden => not_authorized(NOT_ALLOWED_TO_COPY),
         CopyRefusal::NotFound => work_package_not_found(),
         CopyRefusal::Store(e) => internal_error(e),
     }
@@ -2400,7 +2505,7 @@ async fn copy_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> R
     let mut resp = Html(page_shell_at(
         "/",
         &format!("Duplicate work package #{id}"),
-        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+        &format!("{}<main>{fragment}</main>", breadcrumb()),
     ))
     .into_response();
     resp.headers_mut()
@@ -2764,7 +2869,7 @@ fn render_wp_new(
     };
     let legend = match copy_of {
         Some(original) => format!("Duplicate work package #{}", original.id),
-        None => "New work package".to_string(),
+        None => i18n::t("label_work_package_new").to_string(),
     };
     let src = FormSource {
         method: "post",
@@ -2772,8 +2877,8 @@ fn render_wp_new(
         csrf_token,
         record_id: None,
         legend: &legend,
-        submit_label: "Create",
-        cancel_label: "Cancel",
+        submit_label: i18n::t("button_create"),
+        cancel_label: i18n::t("button_cancel"),
         cancel_href: &cancel_href,
         fields,
     };
@@ -2796,7 +2901,8 @@ pub async fn work_package_create(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("New work package", "this action").into_response();
+        return not_connected_page(i18n::t("label_work_package_new"), "this action")
+            .into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -2811,7 +2917,7 @@ async fn create_core<S: CreationStore + ParentStore + CopyStore + GrantStore>(
 ) -> Response {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
     if !matches!(caller, mutation::Caller::Actor { .. }) {
-        return forbidden(SIGN_IN_TO_EDIT);
+        return sign_in_required(SIGN_IN_TO_EDIT);
     }
     if !ctx.csrf_ok(form) {
         return forbidden("Missing or invalid form token. Reload the form and try again.");
@@ -2880,7 +2986,7 @@ async fn create_core<S: CreationStore + ParentStore + CopyStore + GrantStore>(
         match check_parent(store, &caller, by, parent_id).await {
             Ok(_) => {}
             Err(ParentRefusal::Store(e)) => return internal_error(e),
-            Err(refusal) => return create_unprocessable(form, &[refusal.message().to_string()]),
+            Err(refusal) => return create_unprocessable(form, &[refusal.message()]),
         }
     }
     match mutation::create(store, &caller, params).await {
@@ -2890,8 +2996,8 @@ async fn create_core<S: CreationStore + ParentStore + CopyStore + GrantStore>(
             }
             Redirect::to(&created_location(row.id, &dropped)).into_response()
         }
-        Err(MutationError::Unauthenticated) => forbidden(SIGN_IN_TO_EDIT),
-        Err(MutationError::Forbidden) => forbidden(NOT_ALLOWED_TO_ADD),
+        Err(MutationError::Unauthenticated) => sign_in_required(SIGN_IN_TO_EDIT),
+        Err(MutationError::Forbidden) => not_authorized(NOT_ALLOWED_TO_ADD),
         Err(MutationError::Invalid(v)) => create_unprocessable(form, &validation_lines(&v)),
         Err(MutationError::Unresolved(m)) => create_unprocessable(form, &[m]),
         Err(MutationError::NotFound) => status_page(
@@ -2937,9 +3043,11 @@ async fn check_assignee<S: CreationStore + CopyStore>(
     {
         Ok(None)
     } else {
-        Ok(Some(
-            "The chosen user is not allowed to be 'Assignee' for this work package.".to_string(),
-        ))
+        // `invalid_user_assigned_to_work_package` with the property named "Assignee".
+        Ok(Some(i18n::interp(
+            i18n::t("api_v3.errors.validation.invalid_user_assigned_to_work_package"),
+            &[("property", i18n::t("attributes.assigned_to"))],
+        )))
     }
 }
 
@@ -3006,13 +3114,28 @@ enum ParentRefusal {
 impl ParentRefusal {
     /// OpenProject's full message (`en.yml` `does_not_exist`, `cannot_be_milestone`,
     /// `cannot_be_in_another_project`, `error_unauthorized`, with the attribute name "Parent").
-    fn message(&self) -> &str {
+    fn message(&self) -> String {
+        const PARENT: &str = "activerecord.attributes.work_package.parent";
         match self {
-            ParentRefusal::Missing => "Parent does not exist.",
-            ParentRefusal::Hidden => "Parent may not be accessed.",
-            ParentRefusal::Milestone => "Parent cannot be a milestone.",
-            ParentRefusal::OtherProject => "Parent cannot be in another project.",
-            ParentRefusal::Store(m) => m,
+            ParentRefusal::Missing => {
+                i18n::full_message(PARENT, "activerecord.errors.messages.does_not_exist", &[])
+            }
+            ParentRefusal::Hidden => i18n::full_message(
+                PARENT,
+                "activerecord.errors.messages.error_unauthorized",
+                &[],
+            ),
+            ParentRefusal::Milestone => i18n::full_message(
+                PARENT,
+                "activerecord.errors.models.work_package.attributes.parent.cannot_be_milestone",
+                &[],
+            ),
+            ParentRefusal::OtherProject => i18n::full_message(
+                PARENT,
+                "activerecord.errors.models.work_package.attributes.parent.cannot_be_in_another_project",
+                &[],
+            ),
+            ParentRefusal::Store(m) => m.clone(),
         }
     }
 }
@@ -3194,7 +3317,8 @@ pub async fn work_package_delete_form(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Delete work package", "this page").into_response();
+        return not_connected_page(i18n::t("work_packages.delete_dialog.title"), "this page")
+            .into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -3204,16 +3328,33 @@ pub async fn work_package_delete_form(
 /// The page answer to a refused delete.
 fn delete_error_page(e: MutationError) -> Response {
     match e {
-        MutationError::Forbidden => forbidden("You are not allowed to delete this work package."),
+        MutationError::Forbidden => {
+            not_authorized("You are not allowed to delete this work package.")
+        }
         other => mutation_error_page(other),
     }
+}
+
+/// The confirmation sentence. English keeps the port's; German names the work package and
+/// asks OpenProject's own delete confirmation (`text_work_packages_destroy_confirmation`).
+fn delete_question(id: i64, subject: &str) -> String {
+    i18n::by_locale(
+        format!("Delete work package #{id} “{subject}”? This cannot be undone."),
+        || {
+            format!(
+                "{} #{id} “{subject}”: {}",
+                i18n::t("label_work_package"),
+                i18n::t("text_work_packages_destroy_confirmation")
+            )
+        },
+    )
 }
 
 /// Core of [`work_package_delete_form`], generic over the store.
 async fn delete_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> Response {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
     if matches!(caller, mutation::Caller::Anonymous { .. }) {
-        return forbidden(SIGN_IN_TO_EDIT);
+        return sign_in_required(SIGN_IN_TO_EDIT);
     }
     let wp = match mutation::authorize_delete(&PageStore(store), &caller, id).await {
         Ok(ticket) => ticket.existing().clone(),
@@ -3226,17 +3367,19 @@ async fn delete_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) ->
     let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
     let body = format!(
         "<main><form method=\"post\" action=\"/work_packages/{id}/delete\" class=\"confirm\">\
-<p>Delete work package #{id} “{subject}”? This cannot be undone.</p>\
+<p>{question}</p>\
 <input type=\"hidden\" name=\"{CSRF_FIELD}\" value=\"{token}\">\
-<button type=\"submit\" class=\"danger\">Delete</button> \
-<a href=\"/work_packages/{id}\">Cancel</a></form></main>",
-        subject = esc(&wp.subject),
+<button type=\"submit\" class=\"danger\">{delete}</button> \
+<a href=\"/work_packages/{id}\">{cancel}</a></form></main>",
+        question = esc(&delete_question(id, &wp.subject)),
+        delete = esc(i18n::t("button_delete")),
+        cancel = esc(i18n::t("button_cancel")),
         token = esc(&token),
     );
     let mut resp = Html(page_shell_at(
         "/",
-        &format!("Delete work package #{id}"),
-        &format!("{BREADCRUMB}{body}"),
+        &format!("{} #{id}", i18n::t("work_packages.delete_dialog.title")),
+        &format!("{}{body}", breadcrumb()),
     ))
     .into_response();
     resp.headers_mut()
@@ -3261,7 +3404,8 @@ pub async fn work_package_delete(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Delete work package", "this action").into_response();
+        return not_connected_page(i18n::t("work_packages.delete_dialog.title"), "this action")
+            .into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -3282,7 +3426,7 @@ async fn delete_core<S: DeleteStore>(
     // with the sign-in message. The JSON API refuses it the same way (`verified_caller`) before
     // reaching the boundary.
     if matches!(caller, mutation::Caller::Anonymous { .. }) {
-        return forbidden(SIGN_IN_TO_EDIT);
+        return sign_in_required(SIGN_IN_TO_EDIT);
     }
     let ticket = match mutation::authorize_delete(store, &caller, id).await {
         Ok(ticket) => ticket,
@@ -3401,7 +3545,11 @@ pub async fn work_package_list(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Work packages", "the work package list").into_response();
+        return not_connected_page(
+            i18n::t("label_work_package_plural"),
+            "the work package list",
+        )
+        .into_response();
     };
     let tables = match wp_list_names(&pool).await {
         Ok(v) => v,
@@ -3424,7 +3572,8 @@ pub async fn work_package_list(
     let sort = sort_order(&query, "subject");
     let view = pane_view(&query);
     let one = format!(
-        "{BREADCRUMB}{}{}",
+        "{}{}{}",
+        breadcrumb(),
         render_wp_navigator(&page.items, &names, &scope, open, sort, &view),
         truncation_note(page.items.len(), page.total)
     );
@@ -3451,7 +3600,7 @@ pub async fn work_package_list(
     private_no_store(
         Html(page_shell_duo_at(
             "/work_packages",
-            "Work packages",
+            i18n::t("label_work_package_plural"),
             &one,
             &two,
             &rail,
@@ -3470,7 +3619,11 @@ pub async fn project_work_package_list(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Work packages", "the work package list").into_response();
+        return not_connected_page(
+            i18n::t("label_work_package_plural"),
+            "the work package list",
+        )
+        .into_response();
     };
     let project = match lookup(
         ProjectRepository::new(pool.clone()).find_by_id(id).await,
@@ -3526,7 +3679,11 @@ pub async fn project_work_package_list(
     private_no_store(
         Html(page_shell_duo_at(
             "/projects",
-            &format!("Work packages — {}", esc(&project.name)),
+            &format!(
+                "{} — {}",
+                i18n::t("label_work_package_plural"),
+                esc(&project.name)
+            ),
             &one,
             &two,
             &rail,
@@ -3653,9 +3810,9 @@ impl WpPane {
 
     fn label(self) -> &'static str {
         match self {
-            WpPane::Status => "Status",
-            WpPane::Board => "Board",
-            WpPane::Calendar => "Calendar",
+            WpPane::Status => i18n::t("label_status"),
+            WpPane::Board => i18n::t("boards.label_board"),
+            WpPane::Calendar => i18n::t("label_calendar"),
         }
     }
 }
@@ -3728,8 +3885,9 @@ fn wp_nav_sort_control(
         format!("<a href=\"{href}\"{current}>{label}</a>")
     };
     format!(
-        "<nav class=\"wp-nav-sort\" data-wp-nav=\"sort\">Sort: {} · {} · {}</nav>",
-        link("Newest", None),
+        "<nav class=\"wp-nav-sort\" data-wp-nav=\"sort\">{}: {} · {} · {}</nav>",
+        i18n::t("label_sort"),
+        link(i18n::t("forums.show.sort.newest"), None),
         link("Subject A–Z", Some(true)),
         link("Subject Z–A", Some(false))
     )
@@ -4037,7 +4195,10 @@ fn render_wp_board(
     sort: Option<bool>,
     view: &WpPaneView,
 ) -> String {
-    let mut html = String::from("<h2>Board</h2><div class=\"wp-board\">");
+    let mut html = format!(
+        "<h2>{}</h2><div class=\"wp-board\">",
+        esc(i18n::t("boards.label_board"))
+    );
     for (id, name) in wp_status_groups(rows, names) {
         let cards: Vec<&&op_db::work_packages::WorkPackageRow> =
             rows.iter().filter(|w| w.status_id == id).collect();
@@ -4087,8 +4248,10 @@ fn render_wp_calendar(
 ) -> String {
     use chrono::{Datelike, Months, NaiveDate};
     let Some(earliest) = rows.iter().filter_map(|w| w.due_date).min() else {
-        return "<h2>Calendar</h2><p class=\"note\">No work package in this list has a due date.</p>"
-            .to_string();
+        return format!(
+            "<h2>{}</h2><p class=\"note\">No work package in this list has a due date.</p>",
+            esc(i18n::t("label_calendar"))
+        );
     };
     let first = view.month.unwrap_or_else(|| {
         NaiveDate::from_ymd_opt(earliest.year(), earliest.month(), 1).unwrap_or(earliest)
@@ -4102,17 +4265,36 @@ fn render_wp_calendar(
         .checked_sub_months(Months::new(1))
         .filter(|d| d.year() >= 1)
     {
-        nav.push_str(&format!("<a href=\"{}\">← Previous</a> ", month_href(prev)));
+        nav.push_str(&format!(
+            "<a href=\"{}\">← {}</a> ",
+            month_href(prev),
+            esc(i18n::t("label_previous"))
+        ));
     }
-    nav.push_str(&format!("<strong>{}</strong>", first.format("%B %Y")));
+    nav.push_str(&format!(
+        "<strong>{} {}</strong>",
+        i18n::month_name(first.month()),
+        first.format("%Y")
+    ));
     if let Some(next) = next_first.filter(|d| d.year() <= 9999) {
-        nav.push_str(&format!(" <a href=\"{}\">Next →</a>", month_href(next)));
+        nav.push_str(&format!(
+            " <a href=\"{}\">{} →</a>",
+            month_href(next),
+            esc(i18n::t("label_next"))
+        ));
     }
     nav.push_str("</p>");
 
-    let mut html = format!("<h2>Calendar</h2>{nav}<table class=\"wp-calendar\"><thead><tr>");
-    for d in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
-        html.push_str(&format!("<th scope=\"col\">{d}</th>"));
+    let mut html = format!(
+        "<h2>{}</h2>{nav}<table class=\"wp-calendar\"><thead><tr>",
+        esc(i18n::t("label_calendar"))
+    );
+    // Monday first; Rails' `date.abbr_day_names` starts on Sunday (index 0).
+    for d in 1..=7 {
+        html.push_str(&format!(
+            "<th scope=\"col\">{}</th>",
+            esc(i18n::abbr_day_name(d % 7))
+        ));
     }
     html.push_str("</tr></thead><tbody>");
     let lead = first.weekday().num_days_from_monday();
@@ -4263,7 +4445,11 @@ fn render_wp_list(
             ColumnKind::RecordRef,
         ));
     }
-    columns.push(RenderColumn::new("updated", "Updated", ColumnKind::Plain));
+    columns.push(RenderColumn::new(
+        "updated",
+        i18n::tl("attributes.updated_at", "Updated"),
+        ColumnKind::Plain,
+    ));
 
     fn cell<'a>(columns: &'a [RenderColumn], i: usize, data: CellData<'a>) -> CellSource<'a> {
         CellSource {
@@ -4337,7 +4523,7 @@ fn render_wp_list(
     let class_id = canonical_concept_id(&concept).unwrap_or(0);
 
     render_list(
-        "Work packages",
+        i18n::t("label_work_package_plural"),
         class_id,
         &concept,
         &columns,
@@ -4357,7 +4543,7 @@ pub async fn project_index(
     Query(query): Query<HashMap<String, String>>,
 ) -> Html<String> {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Projects", "the project list");
+        return not_connected_page(i18n::t("label_project_plural"), "the project list");
     };
 
     let mut projects = ProjectRepository::new(pool)
@@ -4372,8 +4558,8 @@ pub async fn project_index(
 
     Html(page_shell_at(
         "/projects",
-        "Projects",
-        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+        i18n::t("label_project_plural"),
+        &format!("{}<main>{fragment}</main>", breadcrumb()),
     ))
 }
 
@@ -4462,7 +4648,7 @@ fn render_project_index(projects: &[ProjectRow]) -> String {
     let class_id = canonical_concept_id(&concept).unwrap_or(0);
 
     render_list(
-        "Projects",
+        i18n::t("label_project_plural"),
         class_id,
         &concept,
         &inline_columns,
@@ -4483,7 +4669,7 @@ pub async fn project_detail(
     who: Option<Extension<Who>>,
 ) -> Html<String> {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Project", "this page");
+        return not_connected_page(i18n::t("label_project"), "this page");
     };
 
     let Some(row) = ProjectRepository::new(pool.clone())
@@ -4494,7 +4680,7 @@ pub async fn project_detail(
     else {
         return Html(page_shell_at(
             "/projects",
-            "Project not found",
+            &not_found_title(i18n::t("label_project")),
             &format!("<main><p class=\"empty\">Project #{id} not found.</p></main>"),
         ));
     };
@@ -4522,7 +4708,7 @@ pub async fn project_detail(
     let toolbar = project_detail_toolbar(&pool, &ctx, &row).await;
     Html(page_shell_at(
         "/projects",
-        &format!("Project — {}", esc(&row.name)),
+        &format!("{} — {}", i18n::t("label_project"), esc(&row.name)),
         &format!("{toolbar}<main>{fragment}</main>"),
     ))
 }
@@ -4700,7 +4886,7 @@ pub async fn project_edit_form(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Edit project", "this page").into_response();
+        return not_connected_page(i18n::t("permission_edit_project"), "this page").into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -4727,8 +4913,8 @@ pub async fn project_edit_form(
     let fragment = render_project_edit(&row, &token);
     let mut resp = Html(page_shell_at(
         "/projects",
-        &format!("Edit project #{id}"),
-        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+        &project_edit_title(id),
+        &format!("{}<main>{fragment}</main>", breadcrumb()),
     ))
     .into_response();
     resp.headers_mut()
@@ -4761,9 +4947,9 @@ async fn authorize_project(
     if write_guard::may(&principal, project.active, permission) {
         Ok(())
     } else if matches!(principal, Principal::Anonymous { allowed: false }) {
-        Err(forbidden(SIGN_IN_TO_EDIT))
+        Err(sign_in_required(SIGN_IN_TO_EDIT))
     } else {
-        Err(forbidden("You are not allowed to edit this project."))
+        Err(not_authorized("You are not allowed to edit this project."))
     }
 }
 
@@ -4777,7 +4963,7 @@ fn render_project_edit(row: &ProjectRow, csrf_token: &str) -> String {
     let columns: Vec<RenderColumn> = columns_for(&basis, &form.mask, form.order, &class);
 
     let action = format!("/projects/{}/edit", row.id);
-    let legend = format!("Edit project #{}", row.id);
+    let legend = project_edit_title(row.id);
     let cancel_href = format!("/projects/{}", row.id);
     let description = row.description.clone().unwrap_or_default();
 
@@ -4828,8 +5014,8 @@ fn render_project_edit(row: &ProjectRow, csrf_token: &str) -> String {
         csrf_token,
         record_id: Some(row.id as u64),
         legend: &legend,
-        submit_label: "Save",
-        cancel_label: "Cancel",
+        submit_label: i18n::t("button_save"),
+        cancel_label: i18n::t("button_cancel"),
         cancel_href: &cancel_href,
         fields,
     };
@@ -5056,7 +5242,7 @@ fn page_shell_core(
     };
     format!(
         r#"<!doctype html>
-<html lang="en">
+<html lang="{html_lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -5200,6 +5386,7 @@ fn page_shell_core(
 <div class="a2-shell">{header}<div class="a2-body {mode}">{left_menu}<div class="{center}">{body_html}</div>{right_menu}</div>{footer}</div>
 </body>
 </html>"#,
+        html_lang = crate::i18n::html_lang(),
         zones_css = ZONES_CSS,
         body_grid = body_grid_css(regions),
         phone_css = PHONE_CSS,
@@ -5220,7 +5407,7 @@ fn page_shell_core(
 fn topnav_menu_links() -> String {
     nav::menu()
         .iter()
-        .map(|(label, href)| format!("<a href=\"{href}\">{}</a>", esc(label)))
+        .map(|(label, href)| format!("<a href=\"{href}\">{}</a>", esc(nav::menu_label(label))))
         .collect::<String>()
 }
 
@@ -6449,7 +6636,7 @@ mod tests {
         );
         let hidden = detail_toolbar(None);
         assert!(!hidden.contains("edit-link"), "{hidden}");
-        assert_eq!(hidden, BREADCRUMB);
+        assert_eq!(hidden, breadcrumb());
         // The href is escaped.
         assert!(detail_toolbar(Some("/x\"y")).contains("/x&quot;y"));
     }
@@ -7162,6 +7349,184 @@ mod tests {
         }
         // belongs_to edges are links on the context line, not here.
         assert!(!html.contains("data-role=\"status\""), "{html}");
+    }
+
+    // ── UI language ──────────────────────────────────────────────────
+
+    /// A page rendered with the language a server uses when `OP_LOCALE` is unset.
+    /// Every German word below was checked against `config/locales/crowdin/de.yml`.
+    #[test]
+    fn the_default_language_renders_the_page_shell_in_german() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        let html = page_shell_at("/work_packages", "T", "<main><p>x</p></main>");
+        assert!(html.contains("<html lang=\"de\">"), "{html}");
+        for word in [
+            "Arbeitspakete",
+            "Projekte",
+            "Benutzer",
+            "Beziehungen",
+            "Zeitbuchungen",
+        ] {
+            assert!(html.contains(&format!(">{word}</a>")), "{word}: {html}");
+        }
+        assert!(
+            html.contains(">Typen</a>") && html.contains(">Prioritäten</a>"),
+            "{html}"
+        );
+        assert!(!html.contains(">Work packages</a>"), "{html}");
+        // No OpenProject page named "Journals": it keeps its English label.
+        assert!(html.contains(">Journals</a>"), "{html}");
+    }
+
+    #[test]
+    fn english_keeps_the_old_shell() {
+        let _g = i18n::use_locale(i18n::Locale::En);
+        let html = page_shell_at("/", "T", "<main><p>x</p></main>");
+        assert!(html.contains("<html lang=\"en\">"), "{html}");
+        assert!(
+            html.contains(">Work packages</a>") && html.contains(">Time entries</a>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn the_toolbar_labels_are_german_by_default() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        let bar = toolbar_with(
+            &[
+                Some((i18n::t("button_duplicate"), "/c", "duplicate-link")),
+                Some((i18n::t("button_delete"), "/d", "delete-link")),
+            ],
+            "",
+        );
+        assert!(
+            bar.contains(">Duplizieren</a>") && bar.contains(">Löschen</a>"),
+            "{bar}"
+        );
+        assert!(bar.contains("← Board"), "{bar}");
+        assert!(detail_toolbar(Some("/e")).contains("✎ Bearbeiten"));
+        assert_eq!(
+            [i18n::t("button_watch"), i18n::t("button_unwatch")],
+            ["Beobachten", "Nicht beobachten"]
+        );
+    }
+
+    #[test]
+    fn the_overview_panes_are_german_by_default() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        let html = pane_preview(&dual_rows(), &[("pane", "board")], Some(true));
+        assert!(
+            html.contains(">Status</a>") && html.contains(">Kalender</a>"),
+            "{html}"
+        );
+        assert!(html.contains("<h2>Board</h2>"), "{html}");
+        let sort = nav_for(&[], None, None);
+        assert!(sort.contains("Sortierung: "), "{sort}");
+        assert!(
+            sort.contains(">Neueste</a>") && !sort.contains("Newest"),
+            "{sort}"
+        );
+        let rows = vec![due(work_package(101, "Ship it", 10, 1, 0), 2026, 12, 24)];
+        let cal = pane_preview(&rows, &[("pane", "calendar")], Some(true));
+        assert!(cal.contains("<strong>Dezember 2026</strong>"), "{cal}");
+        let days: Vec<usize> = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+            .iter()
+            .map(|d| cal.find(&format!(">{d}</th>")).expect(d))
+            .collect();
+        assert!(days.windows(2).all(|w| w[0] < w[1]), "Monday first: {cal}");
+        assert!(cal.contains("<h2>Kalender</h2>"), "{cal}");
+        assert!(
+            cal.contains("← Zurück") && cal.contains("Weiter →"),
+            "{cal}"
+        );
+    }
+
+    #[test]
+    fn the_forms_are_german_by_default() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        let wp = work_package(101, "Fix the login bug", 10, 2, 40);
+        let html = render_wp_edit(
+            &wp,
+            &[status(2, "In Progress", 2)],
+            &[wp_type(1, "Bug")],
+            &[],
+            &[],
+            "tok",
+        );
+        assert!(
+            html.contains("Speichern") && html.contains("Abbrechen"),
+            "{html}"
+        );
+        assert!(html.contains("Arbeitspaket #101 editieren"), "{html}");
+        // Captions: OpenProject's attribute names.
+        assert!(
+            html.contains("Thema") && html.contains("Beschreibung"),
+            "{html}"
+        );
+        assert!(
+            !html.contains(">Save<") && !html.contains(">Cancel<"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn the_not_found_page_speaks_openproject_german() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        assert_eq!(
+            notice_file_not_found(),
+            "Die von Ihnen aufgerufene Seite existiert nicht oder ist verschoben worden."
+        );
+        assert_eq!(
+            not_found_title(i18n::t("label_work_package")),
+            "Arbeitspaket nicht gefunden"
+        );
+    }
+
+    /// With `en` the converted words are the old literals, key by key.
+    #[test]
+    fn english_renders_the_old_literals_for_the_converted_captions() {
+        let _g = i18n::use_locale(i18n::Locale::En);
+        let old = [
+            ("subject", "Subject"),
+            ("project", "Project"),
+            ("status", "Status"),
+            ("status_id", "Status"),
+            ("type", "Type"),
+            ("priority", "Priority"),
+            ("author", "Author"),
+            ("assignee", "Assignee"),
+            ("assigned_to_id", "Assignee"),
+            ("start_date", "Start date"),
+            ("due_date", "Due date"),
+            ("estimated_hours", "Estimated hours"),
+            ("done_ratio", "% Done"),
+            ("description", "Description"),
+            ("lock_version", "Lock version"),
+            ("name", "Name"),
+            ("identifier", "Identifier"),
+            ("public", "Public"),
+            ("active", "Active"),
+            ("created_at", "Created"),
+            ("work_items", "Work items"),
+            ("other", "Field"),
+        ];
+        for (name, caption) in old {
+            assert_eq!(caption_for(name), caption, "{name}");
+        }
+    }
+
+    #[test]
+    fn german_captions_use_openproject_attribute_names() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        assert_eq!(caption_for("subject"), "Thema");
+        assert_eq!(caption_for("assigned_to_id"), "Zugewiesen an");
+        assert_eq!(
+            caption_for("due_date"),
+            "Endtermin",
+            "tl: German from attributes.due_date"
+        );
+        assert_eq!(caption_for("start_date"), "Anfangstermin");
+        assert_eq!(caption_for("identifier"), "Kennung");
     }
 }
 
@@ -9015,7 +9380,7 @@ mod write_path_tests {
         let resp = lookup_wp(none).unwrap_err();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let html = body(resp).await;
-        assert!(html.contains(&esc(NOTICE_FILE_NOT_FOUND)), "{html}");
+        assert!(html.contains(&esc(notice_file_not_found())), "{html}");
         let err: Result<Option<i32>, StoreError> = Err(StoreError("x".into()));
         assert_eq!(
             lookup_wp(err).unwrap_err().status(),
@@ -9339,7 +9704,7 @@ mod write_path_tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let html = body(resp).await;
         assert!(html.contains("Work package not found"), "{html}");
-        assert!(html.contains(NOTICE_FILE_NOT_FOUND), "{html}");
+        assert!(html.contains(notice_file_not_found()), "{html}");
 
         let mut broken = Fake::new();
         broken.wp = Err(StoreError("boom".into()));
@@ -9361,7 +9726,7 @@ mod write_path_tests {
         ] {
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
             let html = body(resp).await;
-            assert!(html.contains(NOTICE_FILE_NOT_FOUND), "{html}");
+            assert!(html.contains(notice_file_not_found()), "{html}");
         }
     }
 
@@ -9559,6 +9924,204 @@ mod write_path_tests {
         for f in [&view_only, &blind, &missing, &down] {
             assert!(entries(f).is_empty());
         }
+    }
+
+    // ── UI language: the log time page, its validation lines and the refusals ─────
+
+    /// The Log time page in German: OpenProject's dialog caption, attribute names and
+    /// button words (`caption_log_time_dialog`, `activerecord.attributes.time_entry.*`,
+    /// `button_log_time`, `button_cancel`), and in English the port's old text unchanged.
+    #[tokio::test]
+    async fn the_log_time_page_follows_the_ui_language() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let cx = ctx(Some(&who), &headers, false);
+        let open = || time_log::form_core(&fake, 101, &cx, today());
+        let _g = i18n::use_locale(i18n::Locale::De);
+        let html = body(open().await).await;
+        for text in [
+            "<title>Zeit buchen",
+            "<h1>Zeit buchen – Arbeitspaket #101",
+            "<label>Datum <input",
+            "<label>Stunden <input",
+            "<label>Aktivität <select",
+            "<label>Kommentar <textarea",
+            ">Buchen</button>",
+            ">Abbrechen</a>",
+        ] {
+            assert!(html.contains(text), "{text}: {html}");
+        }
+        for english in ["Log time", "Hours <input", ">Cancel<"] {
+            assert!(!html.contains(english), "{english} in German: {html}");
+        }
+        drop(_g);
+        let _g = i18n::use_locale(i18n::Locale::En);
+        let html = body(open().await).await;
+        for text in [
+            "<h1>Log time on work package #101",
+            "<label>Date <input",
+            "<label>Hours <input",
+            "<label>Activity <select",
+            "<label>Comment <textarea",
+            ">Log time</button>",
+            ">Cancel</a>",
+        ] {
+            assert!(html.contains(text), "{text}: {html}");
+        }
+    }
+
+    /// A refused post lists each message the Rails way, `%{attribute} %{message}`, in the
+    /// attribute names and message texts of `de.yml`.
+    #[tokio::test]
+    async fn german_validation_lines_are_attribute_then_message() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let long = "x".repeat(1_001);
+        let cases: [(&str, (&str, &str), &str); 6] = [
+            (
+                "blank hours",
+                ("time_entry[hours]", ""),
+                "Stunden muss ausgefüllt werden.",
+            ),
+            (
+                "invalid hours",
+                ("time_entry[hours]", "-1"),
+                "Stunden ist ungültig.",
+            ),
+            (
+                "blank date",
+                ("time_entry[spent_on]", ""),
+                "Datum muss ausgefüllt werden.",
+            ),
+            (
+                "late date",
+                ("time_entry[spent_on]", "10000-01-01"),
+                "Datum muss vor oder gleich 9999-12-31 sein.",
+            ),
+            (
+                "foreign activity",
+                ("time_entry[activity_id]", "99"),
+                "Aktivität ist nicht auf einen erlaubten Wert gesetzt.",
+            ),
+            (
+                "long comment",
+                ("time_entry[comments]", long.as_str()),
+                "Kommentar ist zu lang (nicht mehr als 1000 Zeichen).",
+            ),
+        ];
+        for (locale, expect_english) in [(i18n::Locale::De, false), (i18n::Locale::En, true)] {
+            let _g = i18n::use_locale(locale);
+            for (label, (key, value), german) in cases {
+                let form = time_form(&c, "oidc:alice", &[(key, value)]);
+                let resp =
+                    time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
+                assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{label}");
+                let html = body(resp).await;
+                if expect_english {
+                    assert!(!html.contains(german), "{label}: German under en: {html}");
+                } else {
+                    assert!(html.contains(german), "{label}: {html}");
+                    assert!(!html.contains("can't be blank"), "{label}: {html}");
+                }
+            }
+        }
+        assert!(entries(&fake).is_empty());
+    }
+
+    /// The 403 and 500 pages: German is OpenProject's own refusal text; English keeps the
+    /// port's sentence.
+    #[tokio::test]
+    async fn refusal_pages_say_openprojects_words_in_german() {
+        let signed_out = || {
+            let c = cookie();
+            let headers = headers_with_cookie(&c);
+            let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+            async move {
+                body(time_log::form_core(&fake, 101, &ctx(None, &headers, false), today()).await)
+                    .await
+            }
+        };
+        let not_allowed = || async { body(delete_error_page(MutationError::Forbidden)).await };
+        let not_allowed_copy = || async { body(copy_refusal_page(CopyRefusal::Forbidden)).await };
+        let broken = || async { body(internal_error("boom")).await };
+        let _g = i18n::use_locale(i18n::Locale::De);
+        let refusal = "Sie sind nicht berechtigt, auf diese Seite zuzugreifen.";
+        assert!(not_allowed().await.contains(refusal));
+        assert!(not_allowed_copy().await.contains(refusal));
+        let html = signed_out().await;
+        assert!(html.contains(">Anmelden<"), "{html}");
+        assert!(!html.contains("needs a signed-in user"), "{html}");
+        let html = broken().await;
+        assert!(
+            html.contains("Kontaktieren Sie bitte Ihren OpenProject Administrator"),
+            "{html}"
+        );
+        assert!(!html.contains("%{app_title}"), "{html}");
+        assert!(
+            !html.contains("boom"),
+            "the database error is not echoed: {html}"
+        );
+        drop(_g);
+        let _g = i18n::use_locale(i18n::Locale::En);
+        assert!(not_allowed()
+            .await
+            .contains("You are not allowed to delete this work package."));
+        assert!(not_allowed_copy()
+            .await
+            .contains("You are not allowed to duplicate this work package."));
+        assert!(signed_out().await.contains("needs a signed-in user"));
+        assert!(broken()
+            .await
+            .contains("Something went wrong on the server."));
+    }
+
+    /// The parent refusals, the assignee refusal and the delete question: OpenProject's
+    /// own sentences in German, the port's words in English.
+    #[test]
+    fn german_contract_messages_are_openprojects_own() {
+        let refusals = [
+            (
+                ParentRefusal::Missing,
+                "Parent does not exist.",
+                "Übergeordnetes Arbeitspaket existiert nicht.",
+            ),
+            (
+                ParentRefusal::Hidden,
+                "Parent may not be accessed.",
+                "Übergeordnetes Arbeitspaket kann nicht zugegriffen werden.",
+            ),
+            (
+                ParentRefusal::Milestone,
+                "Parent cannot be a milestone.",
+                "Übergeordnetes Arbeitspaket darf kein Meilenstein sein.",
+            ),
+            (
+                ParentRefusal::OtherProject,
+                "Parent cannot be in another project.",
+                "Übergeordnetes Arbeitspaket darf nicht in einem anderen Projekt sein.",
+            ),
+        ];
+        for (refusal, english, german) in refusals {
+            let _g = i18n::use_locale(i18n::Locale::En);
+            assert_eq!(refusal.message(), english);
+            drop(_g);
+            let _g = i18n::use_locale(i18n::Locale::De);
+            assert_eq!(refusal.message(), german);
+        }
+        let _g = i18n::use_locale(i18n::Locale::De);
+        assert_eq!(
+            delete_question(7, "Fix it"),
+            "Arbeitspaket #7 “Fix it”: Sind Sie sicher, dass Sie die ausgewählten \
+             Arbeitspakete löschen möchten?"
+        );
+        drop(_g);
+        let _g = i18n::use_locale(i18n::Locale::En);
+        assert_eq!(
+            delete_question(7, "Fix it"),
+            "Delete work package #7 “Fix it”? This cannot be undone."
+        );
     }
 
     /// A signed-out caller is told to sign in, whatever the work package is: the demo posture

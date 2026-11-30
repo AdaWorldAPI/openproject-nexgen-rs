@@ -150,7 +150,7 @@ pub fn left_menu_html_at(current: &str) -> String {
         out.push_str(&format!(
             "<li><a href=\"{href}\"{marked}>{label}</a></li>",
             href = esc(href),
-            label = esc(label),
+            label = esc(nav::menu_label(label)),
         ));
     }
     out.push_str("</ul>");

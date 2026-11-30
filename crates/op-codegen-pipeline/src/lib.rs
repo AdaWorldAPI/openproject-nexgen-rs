@@ -48,6 +48,9 @@ use ruff_spo_triplet::Triple as RuffTriple;
 #[cfg(feature = "ogar-emit")]
 pub mod ogar_consumer;
 
+/// Harvest of OpenProject's en/de UI strings into `op-server`'s embedded locale file.
+pub mod locale_harvest;
+
 /// Generator for the create-contract admission table in `op-contracts`.
 pub mod admission_gen;
 

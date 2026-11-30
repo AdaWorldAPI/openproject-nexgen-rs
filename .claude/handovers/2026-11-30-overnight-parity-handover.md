@@ -53,12 +53,14 @@ These change op-services, so they wait for one batch with a Charon re-extract. T
 
 ## Open: nexgen, ready to take
 
-- **German as the default UI language** (operator request, 2026-11-30). In progress on branch `claude/ui-german-default`:
-  - the strings are harvested from OpenProject's `en.yml` and `crowdin/de.yml` into an embedded locale file;
-  - a `t(key)` lookup with English fallback;
-  - `OP_LOCALE=en` switches the server back to English.
-
-  The Log time page (`board/time_log.rs`) and the messages coming from op-services and op-api are converted in a follow-up.
+- **German as the default UI language: done in the follow-up PR to #206 (decision 0006).**
+  - The strings come from OpenProject's `en.yml` and `crowdin/de.yml`. `cargo run -p op-codegen-pipeline --bin harvest_locale` harvests the keys listed in `crates/op-codegen-pipeline/config/locale_keys.toml` into `crates/op-server/data/locale.json`.
+  - `OP_LOCALE=en` switches back to English.
+  - Still open:
+    - the Log time page body (`board/time_log.rs`; only its toolbar entry is translated);
+    - the port's own messages (refusals, validation lines, notices);
+    - messages from op-services and op-api;
+    - `Accept-Language` or a per-user locale (today there is one locale per process).
 
 - **Watchers.** Add a unique index (OpenProject has one; `WatcherRepository::create` already maps 23505 to Conflict) and align the op-api watch handlers with the page: they check sign-in only, while the page also requires `view_work_packages`.
 - **Klickwege rows still MISSING** (`.claude/findings/2026-11-22-klickwege-work-packages.md`):
