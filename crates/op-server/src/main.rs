@@ -14,7 +14,11 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::{middleware, routing::get, Router};
+use axum::{
+    middleware,
+    routing::{get, post},
+    Router,
+};
 use tower::ServiceBuilder;
 use tower_http::{
     compression::CompressionLayer,
@@ -353,7 +357,13 @@ fn build_router_with(
         // Rendered detail pages (render-bake `HtmlDetailView`) for the
         // board's own cards/links — distinct from the JSON `/api/v3/...`
         // surface owned by op-api below.
+        .route("/work_packages/new", get(board::work_package_new_form))
+        .route("/work_packages", post(board::work_package_create))
         .route("/work_packages/:id", get(board::work_package_detail))
+        .route(
+            "/work_packages/:id/delete",
+            get(board::work_package_delete_form).post(board::work_package_delete),
+        )
         .route(
             "/work_packages/:id/edit",
             get(board::work_package_edit_form).post(board::work_package_update),

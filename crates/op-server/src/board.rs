@@ -46,7 +46,10 @@ use crate::write_guard::{
     self, actor_key, EditOptions, PageStore, PgWpStore, Principal, StoreError, WpStore, CSRF_FIELD,
     EDIT_PROJECT,
 };
-use op_services::work_packages::mutation::{self, MutationError};
+use op_services::work_packages::mutation::{
+    self, CreationStore, DeleteStore, MutationError, PgMutationStore, ADD_WORK_PACKAGES,
+};
+use op_services::work_packages::WorkPackageParams;
 
 // ── Field basis + FieldMask-driven column projection ─────────────────
 //
@@ -184,6 +187,21 @@ const WP_DETAIL_ORDER: &[&str] = &[
 /// Form skin: the editable work-package fields (posted under their raw
 /// `_id` FK keys, not the association role names — see
 /// [`WP_EXTRA_FIELDS`]).
+/// The new-work-package form: the edit form without `done_ratio` (derived) and
+/// `lock_version` (there is no record yet). Type and status may be left blank:
+/// the boundary then takes the project's first enabled type and `Status.default`.
+const WP_NEW_ORDER: &[&str] = &[
+    "subject",
+    "type_id",
+    "status_id",
+    "priority_id",
+    "assigned_to_id",
+    "start_date",
+    "due_date",
+    "estimated_hours",
+    "description",
+];
+
 const WP_FORM_ORDER: &[&str] = &[
     "subject",
     "status_id",
@@ -614,14 +632,30 @@ const BREADCRUMB: &str = "<p class=\"breadcrumb\"><a href=\"/\">← Board</a></p
 /// Breadcrumb, plus an "Edit" link to the render-bake `HtmlForm` edit route
 /// when the caller may edit the record. The link is shown exactly when the
 /// edit form would open (the same authorization), so it never leads to a 403.
+#[cfg(test)]
 fn detail_toolbar(edit_href: Option<&str>) -> String {
-    match edit_href {
-        Some(href) => format!(
-            "<p class=\"breadcrumb\"><a href=\"/\">← Board</a> · <a href=\"{}\" class=\"edit-link\">✎ Edit</a></p>",
-            esc(href)
-        ),
-        None => BREADCRUMB.to_string(),
+    toolbar(&[edit_href.map(|h| ("✎ Edit", h, "edit-link"))])
+}
+
+/// Breadcrumb plus each present `(label, href, class)` action link, in order.
+/// With no action present it is exactly [`BREADCRUMB`].
+fn toolbar(actions: &[Option<(&str, &str, &str)>]) -> String {
+    let links: String = actions
+        .iter()
+        .flatten()
+        .map(|(label, href, class)| {
+            format!(
+                " · <a href=\"{}\" class=\"{}\">{}</a>",
+                esc(href),
+                esc(class),
+                esc(label)
+            )
+        })
+        .collect();
+    if links.is_empty() {
+        return BREADCRUMB.to_string();
     }
+    format!("<p class=\"breadcrumb\"><a href=\"/\">← Board</a>{links}</p>")
 }
 
 /// The order a `?sort=<column>:asc|desc` query asks for on `column`
@@ -662,8 +696,15 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
         }
         Err(_) => false,
     };
+    let may_delete = mutation::authorize_delete(&PageStore(store), &caller, id)
+        .await
+        .is_ok();
     let edit_href = format!("/work_packages/{id}/edit");
-    detail_toolbar(may_edit.then_some(edit_href.as_str()))
+    let delete_href = format!("/work_packages/{id}/delete");
+    toolbar(&[
+        may_edit.then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
+        may_delete.then_some(("Delete", delete_href.as_str(), "delete-link")),
+    ])
 }
 
 /// The detail toolbar for a project: an Edit link only when the edit handlers
@@ -674,17 +715,37 @@ async fn project_detail_toolbar(
     ctx: &WriteCtx<'_>,
     row: &ProjectRow,
 ) -> String {
-    let may_edit = match write_guard::load_principal(pool, ctx.who, row.id, ctx.allow_anonymous)
+    let principal = match write_guard::load_principal(pool, ctx.who, row.id, ctx.allow_anonymous)
         .await
     {
-        Ok(principal) => write_guard::may(&principal, row.active, EDIT_PROJECT),
+        Ok(principal) => Some(principal),
         Err(e) => {
             tracing::warn!(project = row.id, error = %e.0, "detail page: edit permission not checked");
-            false
+            None
         }
     };
+    project_toolbar(row, principal.as_ref(), ctx)
+}
+
+/// The project toolbar for a resolved principal (`None`: the store could not
+/// say, so nothing is offered). "New work package" needs what
+/// `mutation::create` needs: a signed-in person and `add_work_packages`.
+fn project_toolbar(row: &ProjectRow, principal: Option<&Principal>, ctx: &WriteCtx<'_>) -> String {
+    let may = |permission| principal.is_some_and(|p| write_guard::may(p, row.active, permission));
+    let signed_in = matches!(
+        write_guard::caller_of(ctx.who, ctx.allow_anonymous),
+        mutation::Caller::Actor { .. }
+    );
     let edit_href = format!("/projects/{}/edit", row.id);
-    detail_toolbar(may_edit.then_some(edit_href.as_str()))
+    let new_href = format!("/work_packages/new?project_id={}", row.id);
+    toolbar(&[
+        may(EDIT_PROJECT).then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
+        (signed_in && may(ADD_WORK_PACKAGES)).then_some((
+            "+ New work package",
+            new_href.as_str(),
+            "new-link",
+        )),
+    ])
 }
 
 // ── Work package detail ──────────────────────────────────────────────
@@ -1592,6 +1653,446 @@ fn parse_wp_update(
         category_id: existing.category_id,
         lock_version,
     })
+}
+
+// ── Work package create ──────────────────────────────────────────────
+
+/// GET `/work_packages/new` — the new-work-package form. With `?project_id=`
+/// the project is fixed (hidden field); without it the form offers the active
+/// projects. Only a signed-in person gets the form, and with a fixed project
+/// only one who may add work packages there: the same checks
+/// [`work_package_create`] runs, so the form never leads to a refusal.
+pub async fn work_package_new_form(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
+) -> Response {
+    let Some(pool) = state.db.clone() else {
+        return not_connected_page("New work package", "this page").into_response();
+    };
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    let projects = match ProjectRepository::new(pool.clone())
+        .find_active(op_db::repository::Pagination::new(500, 0))
+        .await
+    {
+        Ok(p) => p.items,
+        Err(e) => return internal_error(e),
+    };
+    new_form_core(&PgWpStore { pool }, &ctx, &query, &projects).await
+}
+
+/// Core of [`work_package_new_form`], generic over the store.
+async fn new_form_core<S: WpStore>(
+    store: &S,
+    ctx: &WriteCtx<'_>,
+    query: &HashMap<String, String>,
+    projects: &[ProjectRow],
+) -> Response {
+    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    if !matches!(caller, mutation::Caller::Actor { .. }) {
+        return forbidden(SIGN_IN_TO_EDIT);
+    }
+    let fixed = match query
+        .get("project_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return status_page(
+                    StatusCode::NOT_FOUND,
+                    "Project not found",
+                    "No project has that id.",
+                )
+            }
+        },
+    };
+    if let Some(project_id) = fixed {
+        // Unknown, archived and foreign projects all answer the same 403, as `create` does.
+        let page_store = PageStore(store);
+        let allowed = match (
+            mutation::MutationStore::project_active(&page_store, project_id).await,
+            mutation::MutationStore::principal(&page_store, &caller, project_id).await,
+        ) {
+            (Ok(active), Ok(principal)) => write_guard::may(&principal, active, ADD_WORK_PACKAGES),
+            (Err(e), _) | (_, Err(e)) => return internal_error(format!("{e:?}")),
+        };
+        if !allowed {
+            return forbidden(NOT_ALLOWED_TO_ADD);
+        }
+    }
+
+    let options = store.edit_options().await;
+    let (cookie, fresh) = match write_guard::cookie_from_headers(ctx.headers) {
+        Some(c) => (c, false),
+        None => (write_guard::new_cookie_value(), true),
+    };
+    let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
+    let fragment = render_wp_new(fixed, projects, &options, &token);
+    let mut resp = Html(page_shell_at(
+        "/",
+        "New work package",
+        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+    ))
+    .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if fresh {
+        if let Ok(v) =
+            HeaderValue::from_str(&write_guard::set_cookie_value(&cookie, ctx.secure_cookie))
+        {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    resp
+}
+
+/// The answer when the caller may not add work packages in the chosen project.
+const NOT_ALLOWED_TO_ADD: &str = "You are not allowed to add work packages in this project.";
+
+fn select_options<T>(rows: &[T], f: impl Fn(&T) -> (i64, String)) -> Vec<SelectOptionOwned> {
+    rows.iter()
+        .map(|r| {
+            let (id, label) = f(r);
+            SelectOptionOwned {
+                value: id.to_string(),
+                label,
+            }
+        })
+        .collect()
+}
+
+/// Render the new-work-package form fragment (pure — no DB access).
+fn render_wp_new(
+    fixed_project: Option<i64>,
+    projects: &[ProjectRow],
+    options: &EditOptions,
+    csrf_token: &str,
+) -> String {
+    let class = project_work_item();
+    let basis = wp_basis();
+    let form = skin(&basis, WP_NEW_ORDER);
+    let columns: Vec<RenderColumn> = columns_for(&basis, &form.mask, form.order, &class);
+    let project_col = RenderColumn::new(
+        "project_id".to_string(),
+        caption_for("project"),
+        kind_for("project_id", &class),
+    );
+    let col = |name: &str| columns.iter().find(|c| c.name == name);
+
+    let mut fields: Vec<FormFieldSource<'_>> = Vec::new();
+    fields.push(FormFieldSource {
+        column: &project_col,
+        css_classes: "",
+        hint: "",
+        data: match fixed_project {
+            Some(id) => InputData::Hidden {
+                value: id.to_string(),
+            },
+            None => InputData::Select {
+                value: String::new(),
+                required: true,
+                options: select_options(projects, |p| (p.id, p.name.clone())),
+            },
+        },
+    });
+    let text = |required| InputData::Text {
+        value: String::new(),
+        required,
+        placeholder: String::new(),
+    };
+    let pick = |opts, required| InputData::Select {
+        value: String::new(),
+        required,
+        options: opts,
+    };
+    for name in WP_NEW_ORDER {
+        let Some(column) = col(name) else { continue };
+        let data = match *name {
+            "subject" => text(true),
+            "type_id" => pick(
+                select_options(&options.types, |t| (t.id, t.name.clone())),
+                false,
+            ),
+            "status_id" => pick(
+                select_options(&options.statuses, |s| (s.id, s.name.clone())),
+                false,
+            ),
+            "priority_id" => pick(
+                select_options(&options.priorities, |p| (p.id, p.name.clone())),
+                false,
+            ),
+            "assigned_to_id" => pick(
+                select_options(&options.users, |u| (u.id, u.full_name())),
+                false,
+            ),
+            "start_date" | "due_date" => InputData::Date {
+                value: String::new(),
+                required: false,
+            },
+            "estimated_hours" => InputData::Number {
+                value: String::new(),
+                required: false,
+                step: "0.01".to_string(),
+            },
+            "description" => InputData::TextArea {
+                value: String::new(),
+                rows: 6,
+                required: false,
+                placeholder: String::new(),
+            },
+            _ => continue,
+        };
+        fields.push(FormFieldSource {
+            column,
+            css_classes: "",
+            hint: "",
+            data,
+        });
+    }
+
+    let cancel_href = match fixed_project {
+        Some(id) => format!("/projects/{id}"),
+        None => "/".to_string(),
+    };
+    let src = FormSource {
+        method: "post",
+        action: "/work_packages",
+        csrf_token,
+        record_id: None,
+        legend: "New work package",
+        submit_label: "Create",
+        cancel_label: "Cancel",
+        cancel_href: &cancel_href,
+        fields,
+    };
+    let concept = class.canonical_concept.clone().unwrap_or_default();
+    let class_id = canonical_concept_id(&concept).unwrap_or(0);
+    render_form(class_id, &concept, &src)
+        .unwrap_or_else(|e| format!("<pre>render error: {e}</pre>"))
+}
+
+/// POST `/work_packages` — create a work package through `mutation::create`
+/// (the boundary the JSON API uses) and redirect to it.
+///
+/// Guards, in order, each answering before anything is written: not signed in
+/// 403, bad CSRF token 403, malformed field 422; then the boundary decides
+/// (no project / invalid attributes 422, not allowed in the project 403).
+pub async fn work_package_create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(pool) = state.db.clone() else {
+        return not_connected_page("New work package", "this action").into_response();
+    };
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    create_core(&PgMutationStore { pool }, &ctx, &form).await
+}
+
+/// Core of [`work_package_create`], generic over the store.
+async fn create_core<S: CreationStore>(
+    store: &S,
+    ctx: &WriteCtx<'_>,
+    form: &HashMap<String, String>,
+) -> Response {
+    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    if !matches!(caller, mutation::Caller::Actor { .. }) {
+        return forbidden(SIGN_IN_TO_EDIT);
+    }
+    if !ctx.csrf_ok(form) {
+        return forbidden("Missing or invalid form token. Reload the form and try again.");
+    }
+    let params = match parse_wp_create(form) {
+        Ok(p) => p,
+        Err(e) => {
+            return create_unprocessable(&[format!(
+                "{} ({}) is not valid. Expected {}; got “{}”.",
+                caption_for(e.field),
+                e.field,
+                e.expected,
+                e.value
+            )])
+        }
+    };
+    match mutation::create(store, &caller, params).await {
+        Ok(row) => Redirect::to(&format!("/work_packages/{}", row.id)).into_response(),
+        Err(MutationError::Unauthenticated) => forbidden(SIGN_IN_TO_EDIT),
+        Err(MutationError::Forbidden) => forbidden(NOT_ALLOWED_TO_ADD),
+        Err(MutationError::Invalid(v)) => create_unprocessable(&validation_lines(&v)),
+        Err(MutationError::Unresolved(m)) => create_unprocessable(&[m]),
+        Err(MutationError::NotFound) => status_page(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            "A record the form refers to no longer exists.",
+        ),
+        Err(MutationError::Conflict(m) | MutationError::Store(m)) => internal_error(m),
+    }
+}
+
+/// `field: code` lines of a validation result, sorted so the page is stable.
+fn validation_lines(v: &op_core::error::ValidationErrors) -> Vec<String> {
+    let mut lines: Vec<String> = v
+        .errors
+        .iter()
+        .flat_map(|(field, codes)| codes.iter().map(move |c| format!("{field}: {c}")))
+        .chain(v.base_errors.iter().cloned())
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// HTTP 422 for a refused create; nothing was saved.
+fn create_unprocessable(lines: &[String]) -> Response {
+    let items: String = lines
+        .iter()
+        .map(|l| format!("<li>{}</li>", esc(l)))
+        .collect();
+    let body = format!(
+        "<main><p class=\"empty\">Could not create the work package. Nothing was saved.</p>\
+<ul class=\"errors\">{items}</ul>\
+<p><a href=\"/work_packages/new\">← Back to the form</a></p></main>"
+    );
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Html(page_shell("Work package not created", &body)),
+    )
+        .into_response()
+}
+
+/// Parse a submitted new-work-package form (pure). Blank optional fields stay
+/// `None` so the boundary applies Rails' defaults; a present but unreadable
+/// value is an error naming the field.
+fn parse_wp_create(form: &HashMap<String, String>) -> Result<WorkPackageParams, FieldError> {
+    let non_empty = |k: &str| form.get(k).map(|s| s.trim()).filter(|s| !s.is_empty());
+    let int: fn(&str) -> Option<i64> = |s| s.parse().ok();
+    let date: fn(&str) -> Option<chrono::NaiveDate> =
+        |s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
+    Ok(WorkPackageParams {
+        subject: non_empty("subject").map(str::to_string),
+        description: non_empty("description").map(str::to_string),
+        project_id: parse_field(form, "project_id", "a whole number", int)?,
+        type_id: parse_field(form, "type_id", "a whole number", int)?,
+        status_id: parse_field(form, "status_id", "a whole number", int)?,
+        priority_id: parse_field(form, "priority_id", "a whole number", int)?,
+        assigned_to_id: parse_field(form, "assigned_to_id", "a whole number", int)?,
+        start_date: parse_field(form, "start_date", "a date as YYYY-MM-DD", date)?,
+        due_date: parse_field(form, "due_date", "a date as YYYY-MM-DD", date)?,
+        estimated_hours: parse_field(form, "estimated_hours", "a number", |s| {
+            s.parse::<f64>().ok().filter(|h| h.is_finite())
+        })?,
+        ..WorkPackageParams::default()
+    })
+}
+
+// ── Work package delete ──────────────────────────────────────────────
+
+/// GET `/work_packages/:id/delete` — confirm before deleting. Only a caller
+/// who may delete the work package gets the page.
+pub async fn work_package_delete_form(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
+) -> Response {
+    let Some(pool) = state.db.clone() else {
+        return not_connected_page("Delete work package", "this page").into_response();
+    };
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    delete_form_core(&PgWpStore { pool }, id, &ctx).await
+}
+
+/// The page answer to a refused delete.
+fn delete_error_page(e: MutationError, id: i64) -> Response {
+    match e {
+        MutationError::Forbidden => forbidden("You are not allowed to delete this work package."),
+        other => mutation_error_page(other, id),
+    }
+}
+
+/// Core of [`work_package_delete_form`], generic over the store.
+async fn delete_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> Response {
+    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    let wp = match mutation::authorize_delete(&PageStore(store), &caller, id).await {
+        Ok(ticket) => ticket.existing().clone(),
+        Err(e) => return delete_error_page(e, id),
+    };
+    let (cookie, fresh) = match write_guard::cookie_from_headers(ctx.headers) {
+        Some(c) => (c, false),
+        None => (write_guard::new_cookie_value(), true),
+    };
+    let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
+    let body = format!(
+        "<main><form method=\"post\" action=\"/work_packages/{id}/delete\" class=\"confirm\">\
+<p>Delete work package #{id} “{subject}”? This cannot be undone.</p>\
+<input type=\"hidden\" name=\"{CSRF_FIELD}\" value=\"{token}\">\
+<button type=\"submit\" class=\"danger\">Delete</button> \
+<a href=\"/work_packages/{id}\">Cancel</a></form></main>",
+        subject = esc(&wp.subject),
+        token = esc(&token),
+    );
+    let mut resp = Html(page_shell_at(
+        "/",
+        &format!("Delete work package #{id}"),
+        &format!("{BREADCRUMB}{body}"),
+    ))
+    .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if fresh {
+        if let Ok(v) =
+            HeaderValue::from_str(&write_guard::set_cookie_value(&cookie, ctx.secure_cookie))
+        {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    resp
+}
+
+/// POST `/work_packages/:id/delete` — delete through `mutation::authorize_delete`
+/// and redirect to the work package's project.
+pub async fn work_package_delete(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(pool) = state.db.clone() else {
+        return not_connected_page("Delete work package", "this action").into_response();
+    };
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    delete_core(&PgMutationStore { pool }, id, &ctx, &form).await
+}
+
+/// Core of [`work_package_delete`]: authorize, then CSRF, then delete.
+async fn delete_core<S: DeleteStore>(
+    store: &S,
+    id: i64,
+    ctx: &WriteCtx<'_>,
+    form: &HashMap<String, String>,
+) -> Response {
+    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    let ticket = match mutation::authorize_delete(store, &caller, id).await {
+        Ok(ticket) => ticket,
+        Err(e) => return delete_error_page(e, id),
+    };
+    if !ctx.csrf_ok(form) {
+        return forbidden("Missing or invalid form token. Reload the page and try again.");
+    }
+    let project_id = ticket.existing().project_id;
+    match ticket.commit(store).await {
+        Ok(()) => Redirect::to(&format!("/projects/{project_id}")).into_response(),
+        Err(e) => delete_error_page(e, id),
+    }
 }
 
 // ── Project index ────────────────────────────────────────────────────
@@ -3383,6 +3884,8 @@ mod write_path_tests {
         admin: bool,
         updates: Mutex<Vec<(i64, UpdateWorkPackageDto)>>,
         update_fails: bool,
+        deletes: Mutex<Vec<i64>>,
+        inserts: Mutex<Vec<op_db::work_packages::CreateWorkPackageDto>>,
     }
 
     impl Fake {
@@ -3395,6 +3898,8 @@ mod write_path_tests {
                 admin: false,
                 updates: Mutex::new(Vec::new()),
                 update_fails: false,
+                deletes: Mutex::new(Vec::new()),
+                inserts: Mutex::new(Vec::new()),
             }
         }
         fn member_of(mut self, project: i64, perms: &[&str]) -> Self {
@@ -3457,6 +3962,57 @@ mod write_path_tests {
             }
             self.updates.lock().unwrap().push((id, dto));
             Ok(wp())
+        }
+    }
+
+    // The create and delete seams, on the same fake: `PageStore<Fake>` answers the
+    // authorization reads from `WpStore`, and records what it is asked to write.
+    impl DeleteStore for PageStore<'_, Fake> {
+        async fn delete_wp(&self, id: i64) -> Result<(), mutation::StoreFailure> {
+            self.0.deletes.lock().unwrap().push(id);
+            Ok(())
+        }
+    }
+
+    impl CreationStore for PageStore<'_, Fake> {
+        async fn author_id(&self, caller: &Caller) -> Result<Option<i64>, mutation::StoreFailure> {
+            Ok(matches!(caller, Caller::Actor { .. }).then_some(1))
+        }
+        async fn first_enabled_type(
+            &self,
+            _project_id: i64,
+        ) -> Result<Option<i64>, mutation::StoreFailure> {
+            Ok(Some(42))
+        }
+        async fn default_status(&self) -> Result<Option<i64>, mutation::StoreFailure> {
+            Ok(Some(99))
+        }
+        async fn default_priority(&self) -> Result<Option<i64>, mutation::StoreFailure> {
+            Ok(Some(55))
+        }
+        async fn status_is_closed(
+            &self,
+            _status_id: i64,
+        ) -> Result<Option<bool>, mutation::StoreFailure> {
+            Ok(Some(false))
+        }
+        async fn insert_wp(
+            &self,
+            dto: op_db::work_packages::CreateWorkPackageDto,
+        ) -> Result<op_db::work_packages::WorkPackageRow, mutation::StoreFailure> {
+            let mut row = wp();
+            row.id = 500;
+            row.project_id = dto.project_id;
+            row.subject = dto.subject.clone();
+            self.0.inserts.lock().unwrap().push(dto);
+            Ok(row)
+        }
+        async fn create_unit_of_work(
+            &self,
+            caller: &Caller,
+            params: WorkPackageParams,
+        ) -> Result<op_db::work_packages::WorkPackageRow, MutationError> {
+            mutation::create_in(self, caller, params).await
         }
     }
 
@@ -4054,5 +4610,289 @@ mod write_path_tests {
             shown_any,
             "the link is shown for someone, or this proves nothing"
         );
+    }
+
+    // ── create ───────────────────────────────────────────────────────
+
+    fn create_form(cookie: &str, fields: &[(&str, &str)]) -> HashMap<String, String> {
+        let mut f: HashMap<String, String> = fields
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        f.insert(
+            CSRF_FIELD.into(),
+            write_guard::token_for(SECRET, cookie, "oidc:alice"),
+        );
+        f
+    }
+
+    #[tokio::test]
+    async fn a_new_work_package_is_created_through_the_boundary_and_opened() {
+        let fake = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let form = create_form(&c, &[("project_id", "10"), ("subject", "Fresh task")]);
+        let resp = create_core(&PageStore(&fake), &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/work_packages/500");
+        let inserts = fake.inserts.lock().unwrap();
+        assert_eq!(inserts.len(), 1);
+        let dto = &inserts[0];
+        assert_eq!(
+            (dto.project_id, dto.subject.as_str()),
+            (PROJECT, "Fresh task")
+        );
+        // Blank type and status take the boundary's defaults, the author is the caller.
+        assert_eq!((dto.type_id, dto.status_id, dto.author_id), (42, 99, 1));
+    }
+
+    #[tokio::test]
+    async fn a_create_is_refused_before_any_insert() {
+        let c = cookie();
+        let headers = headers_with_cookie(&c);
+        let alice = alice();
+        let good = create_form(&c, &[("project_id", "10"), ("subject", "x")]);
+        let mut bad_token = good.clone();
+        bad_token.insert(CSRF_FIELD.into(), "forged".into());
+        let no_project = create_form(&c, &[("subject", "x")]);
+        let bad_date = create_form(
+            &c,
+            &[
+                ("project_id", "10"),
+                ("subject", "x"),
+                ("due_date", "31.12.2026"),
+            ],
+        );
+        let adder = || Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let cases: [(
+            &str,
+            Fake,
+            Option<&Who>,
+            &HashMap<String, String>,
+            StatusCode,
+            &str,
+        ); 5] = [
+            (
+                "signed out",
+                adder(),
+                None,
+                &good,
+                StatusCode::FORBIDDEN,
+                "signed-in",
+            ),
+            (
+                "forged token",
+                adder(),
+                Some(&alice),
+                &bad_token,
+                StatusCode::FORBIDDEN,
+                "form token",
+            ),
+            (
+                "no add permission",
+                Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]),
+                Some(&alice),
+                &good,
+                StatusCode::FORBIDDEN,
+                "not allowed to add",
+            ),
+            (
+                "no project",
+                adder(),
+                Some(&alice),
+                &no_project,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "project: blank",
+            ),
+            (
+                "unreadable date",
+                adder(),
+                Some(&alice),
+                &bad_date,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "31.12.2026",
+            ),
+        ];
+        for (label, fake, who, form, status, says) in cases {
+            let resp = create_core(&PageStore(&fake), &ctx(who, &headers, false), form).await;
+            assert_eq!(resp.status(), status, "{label}");
+            let text = body(resp).await;
+            assert!(text.contains(says), "{label}: {text}");
+            assert_eq!(
+                fake.inserts.lock().unwrap().len(),
+                0,
+                "{label}: nothing inserted"
+            );
+        }
+    }
+
+    fn project_row(id: i64) -> ProjectRow {
+        ProjectRow {
+            id,
+            name: "Demo".into(),
+            description: None,
+            identifier: "demo".into(),
+            public: false,
+            parent_id: None,
+            lft: 1,
+            rgt: 2,
+            active: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
+    /// The project page offers "New work package" exactly when the new form
+    /// opens for that project.
+    #[tokio::test]
+    async fn the_project_page_offers_new_exactly_when_the_new_form_opens() {
+        let alice = alice();
+        let none = HeaderMap::new();
+        let adder = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let elsewhere = Fake::new().member_of(OTHER_PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let editor = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let query = HashMap::from([("project_id".to_string(), PROJECT.to_string())]);
+        let cases: [(&str, &Fake, Option<&Who>, bool); 4] = [
+            ("may add here", &adder, Some(&alice), true),
+            ("may add elsewhere", &elsewhere, Some(&alice), false),
+            ("may only edit", &editor, Some(&alice), false),
+            ("signed out", &adder, None, false),
+        ];
+        let mut offered_any = false;
+        for (label, fake, who, expect) in cases {
+            let cx = ctx(who, &none, false);
+            let opens = new_form_core(fake, &cx, &query, &[]).await.status() == StatusCode::OK;
+            let caller = write_guard::caller_of(who, false);
+            let principal = mutation::MutationStore::principal(&PageStore(fake), &caller, PROJECT)
+                .await
+                .ok();
+            let bar = project_toolbar(&project_row(PROJECT), principal.as_ref(), &cx);
+            let offered = bar.contains("href=\"/work_packages/new?project_id=10\"");
+            assert_eq!(offered, expect, "{label}: {bar}");
+            assert_eq!(offered, opens, "{label}: link and form disagree");
+            offered_any |= offered;
+        }
+        assert!(offered_any, "offered to someone, or this proves nothing");
+    }
+
+    #[tokio::test]
+    async fn the_new_form_posts_to_create_with_a_token_and_the_fixed_project() {
+        let fake = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let query = HashMap::from([("project_id".to_string(), "10".to_string())]);
+        let resp = new_form_core(&fake, &ctx(Some(&who), &headers, false), &query, &[]).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = body(resp).await;
+        assert!(html.contains("action=\"/work_packages\""), "{html}");
+        let token = write_guard::token_for(SECRET, &c, "oidc:alice");
+        assert!(
+            html.contains(&token),
+            "the form carries the token create accepts"
+        );
+        assert!(html.contains("name=\"project_id\""), "{html}");
+        assert!(html.contains("value=\"10\""), "{html}");
+        assert!(!html.contains("name=\"lock_version\""), "{html}");
+    }
+
+    // ── delete ───────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_delete_needs_the_permission_and_the_token_then_returns_to_the_project() {
+        let deleter = || Fake::new().member_of(PROJECT, &[mutation::DELETE_WORK_PACKAGES]);
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let token_form = HashMap::from([(
+            CSRF_FIELD.to_string(),
+            write_guard::token_for(SECRET, &c, "oidc:alice"),
+        )]);
+
+        // Allowed: the confirm page opens and carries the token; the post deletes.
+        let fake = deleter();
+        let cx = ctx(Some(&who), &headers, false);
+        let confirm = delete_form_core(&fake, 101, &cx).await;
+        assert_eq!(confirm.status(), StatusCode::OK);
+        assert!(body(confirm).await.contains(&token_form[CSRF_FIELD]));
+        let resp = delete_core(&PageStore(&fake), 101, &cx, &token_form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/projects/10");
+        assert_eq!(*fake.deletes.lock().unwrap(), vec![101]);
+
+        // Refused, each before any delete.
+        let editor = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let forged = HashMap::from([(CSRF_FIELD.to_string(), "forged".to_string())]);
+        let fake2 = deleter();
+        let cases: [(
+            &str,
+            &Fake,
+            Option<&Who>,
+            &HashMap<String, String>,
+            StatusCode,
+        ); 3] = [
+            (
+                "may only edit",
+                &editor,
+                Some(&who),
+                &token_form,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "signed out",
+                &fake2,
+                None,
+                &token_form,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "forged token",
+                &fake2,
+                Some(&who),
+                &forged,
+                StatusCode::FORBIDDEN,
+            ),
+        ];
+        for (label, fake, who, form, status) in cases {
+            let cx = ctx(who, &headers, false);
+            assert_eq!(
+                delete_core(&PageStore(fake), 101, &cx, form).await.status(),
+                status,
+                "{label}"
+            );
+            assert!(
+                fake.deletes.lock().unwrap().is_empty(),
+                "{label}: nothing deleted"
+            );
+        }
+        assert_eq!(
+            delete_form_core(&editor, 101, &ctx(Some(&who), &headers, false))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// The Delete link follows the confirm page's own decision.
+    #[tokio::test]
+    async fn the_detail_page_shows_delete_exactly_when_the_confirm_page_opens() {
+        let alice = alice();
+        let none = HeaderMap::new();
+        let deleter = Fake::new().member_of(PROJECT, &[mutation::DELETE_WORK_PACKAGES]);
+        let editor = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let cases: [(&str, &Fake, Option<&Who>, bool); 3] = [
+            ("may delete", &deleter, Some(&alice), true),
+            ("may only edit", &editor, Some(&alice), false),
+            ("signed out", &deleter, None, false),
+        ];
+        let mut shown_any = false;
+        for (label, fake, who, expect) in cases {
+            let cx = ctx(who, &none, false);
+            let opens = delete_form_core(fake, 101, &cx).await.status() == StatusCode::OK;
+            let bar = wp_detail_toolbar(fake, &cx, 101).await;
+            let shown = bar.contains("href=\"/work_packages/101/delete\"");
+            assert_eq!(shown, expect, "{label}: {bar}");
+            assert_eq!(shown, opens, "{label}: link and page disagree");
+            shown_any |= shown;
+        }
+        assert!(shown_any, "shown to someone, or this proves nothing");
     }
 }
