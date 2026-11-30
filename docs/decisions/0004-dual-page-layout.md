@@ -1,0 +1,52 @@
+# 0004 — The work-package lists as a dual page
+
+Status: accepted (owner layout, 2026-11-30). Follows the K2 lists (`GET /work_packages`,
+`GET /projects/:id/work_packages`).
+
+## OpenProject behaviour
+
+OpenProject's work-package list has a split screen: the list on the left, the selected work
+package's details on the right. In OpenProject 2725194 that is the split view component
+(`frontend/src/app/features/work-packages/routing/wp-split-view/`, registered as the custom
+element `opce-wp-split-view` in `frontend/src/app/app.module.ts:401`).
+
+## Port
+
+The two list routes render on the shared `a2ui-layout` grid in `LayoutMode::MainWide` (210px menu |
+centre | 70px rail). The centre carries the `.a2-duo` class, which splits it into two equal planes:
+1920px = 210 + 2 × 820 + 70 (`a2ui-layout` pins this arithmetic in its tests). The two planes are
+`<div class="plane" data-plane="1|2">` inside `<div class="region-center a2-duo">`. The rail is an
+empty `<aside class="region-right_panel … rightmenu" data-region="rail">`; the dual page always
+renders it, whatever the region mask says, because the grid has the column either way. Tool icons
+are a later slice.
+
+- **Left plane (navigator).** Each project is a folder: 📂 when it holds the selected work package
+  (or is the only project listed, on `/projects/:id/work_packages`), 📁 otherwise. Beneath it the
+  project's open work packages form a tree by `parent_id`; a work package with children shows
+  📁, or 📂 when it is the selected one or an ancestor of it. A work package whose parent is not
+  among the listed rows of its project (closed, truncated, or in another project) is a root.
+  A link keeps the list in place and selects with `?open=<work package id>`, preserving a valid
+  `sort=subject:asc|desc`.
+- **Right plane (preview).** With a selected work package: `render_wp_detail` plus an "Open full
+  page" link to `/work_packages/:id`. Otherwise an overview: one row per open status, in status
+  position order, with the number of listed work packages in it.
+- **Selection is scoped to the list.** An `open` id that is not in the list (unknown, closed, or
+  another project's on the per-project route) selects nothing and shows the overview; it is not
+  an error.
+- **Data rules are K2's.** Open work packages only (`find_open`), newest first, subject sort on
+  request, truncation note unchanged. `open_sorted` is the one place the rule lives; both
+  `render_wp_list` and the navigator use it.
+- **Phone width.** `PHONE_CSS` (emitted last) makes `.a2-duo` a block, so the planes stack.
+
+## Decision
+
+The folder navigator is the port's choice for the 820px left plane, with the owner's layout. It is
+not OpenProject's table: the column table `render_wp_list` remains in the code and is no longer
+what the two list routes render.
+
+Not done: the navigator lists every open work package of the fetched page (at most `LIST_LIMIT`,
+500) without collapsing folders; a project with thousands of open work packages shows the newest
+500, with the truncation note.
+
+**Revisit when** the tool rail (next slice) needs the planes' data differently, or when a project's
+open work packages outgrow one page and folders must load their children on demand.
