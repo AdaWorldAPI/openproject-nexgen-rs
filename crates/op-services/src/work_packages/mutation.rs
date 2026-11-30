@@ -1886,7 +1886,8 @@ impl PgCreateScope {
     /// The whole delete on the open transaction, in OpenProject's order: the advisory lock
     /// (`mutex_on_WorkPackage_<id>`, as [`PgCreateScope::update_in`]), then the lookup and
     /// authorization ([`authorize_delete`], which refuses an anonymous caller), then the DELETE
-    /// (`BaseServices::Delete#persist`, `app/services/base_services/delete.rb:37-46`).
+    /// (`BaseServices::Delete#persist`, `app/services/base_services/delete.rb:37-46`) and what
+    /// OpenProject removes with the work package ([`PgCreateScope::delete_dependents`]).
     pub async fn delete_in(&self, caller: &Caller, id: Id) -> Result<(), MutationError> {
         self.lock_work_package(id).await?;
         authorize_delete(self, caller, id).await?;
@@ -1898,6 +1899,54 @@ impl PgCreateScope {
             .map_err(db_failure)?;
         if result.rows_affected() == 0 {
             return Err(MutationError::NotFound);
+        }
+        drop(tx);
+        self.delete_dependents(id).await
+    }
+
+    /// What `WorkPackage#destroy` removes with the row, on the open transaction. This schema has
+    /// no foreign keys, so every dependent is deleted explicitly:
+    ///
+    /// - the journals and their `work_package_journals` data rows: `acts_as_journalized` declares
+    ///   `has_many :journals, dependent: :destroy`
+    ///   (`lib_static/plugins/acts_as_journalized/lib/acts/journalized/options.rb:106`) and
+    ///   `Journal belongs_to :data, polymorphic: true, dependent: :destroy`
+    ///   (`app/models/journal.rb:142`). The data rows go first, while `journals.data_id` still
+    ///   points at them;
+    /// - the watchers: `acts_as_watchable` declares
+    ///   `has_many :watchers, as: :watchable, dependent: :delete_all`
+    ///   (`lib_static/open_project/acts/watchable.rb:63`);
+    /// - the relations in both directions: `has_many :relations, dependent: :destroy`, scoped by
+    ///   `of_work_package` to `from_id` or `to_id` (`app/models/work_packages/relations.rb:36-41`);
+    /// - the time entries logged on it: `has_many :time_entries, dependent: :delete_all`
+    ///   (`app/models/work_package.rb:68`). `DeleteService` never asks for another action: the
+    ///   "ask before destruction" cleanup (`nullify`, `reassign`) is the controller's, and its
+    ///   default is `destroy` (`app/models/work_package/ask_before_destruction.rb:46`);
+    /// - the attachment rows: `acts_as_attachable` declares
+    ///   `has_many :attachments, as: :container, dependent: :destroy`
+    ///   (`lib_static/plugins/acts_as_attachable/lib/acts_as_attachable.rb:50-52`).
+    ///
+    /// Not here: the descendants (delete slice 3), the rescheduling of successors and the update of
+    /// ancestors (`delete_service.rb:50-54`), the notifications (`delete_service.rb:136-140`) and
+    /// the rows of tables this schema lacks (custom values, file links, meeting items, labelings).
+    async fn delete_dependents(&self, id: Id) -> Result<(), MutationError> {
+        let mut tx = self.tx.lock().await;
+        for sql in [
+            "DELETE FROM work_package_journals WHERE id IN ( \
+                 SELECT data_id FROM journals \
+                 WHERE journable_type = 'WorkPackage' AND journable_id = $1 \
+                   AND data_type = 'Journal::WorkPackageJournal')",
+            "DELETE FROM journals WHERE journable_type = 'WorkPackage' AND journable_id = $1",
+            "DELETE FROM watchers WHERE watchable_type = 'WorkPackage' AND watchable_id = $1",
+            "DELETE FROM relations WHERE from_id = $1 OR to_id = $1",
+            "DELETE FROM time_entries WHERE work_package_id = $1",
+            "DELETE FROM attachments WHERE container_type = 'WorkPackage' AND container_id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(db_failure)?;
         }
         Ok(())
     }

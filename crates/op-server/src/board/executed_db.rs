@@ -3979,6 +3979,13 @@ async fn delete_step(pool: &PgPool, verify: &PgPool, t: &mut Tally) {
     // `BaseServices::BaseCallable#call` in `ActiveRecord::Base.transaction`): a failure after the
     // DELETE (`delete_then`'s hook) rolls the row back, byte-identical; the control commits and
     // the row is gone. A gains `delete_work_packages` here, so no earlier step sees it.
+    //
+    // What `WorkPackage#destroy` removes with the row goes in the same transaction: the journals
+    // and their data rows (`acts_as_journalized`), the watchers (`acts_as_watchable`), the
+    // relations in both directions (`has_many :relations, dependent: :destroy`), the time entries
+    // (`dependent: :delete_all`) and the attachments (`acts_as_attachable`). D carries one of each
+    // (the journal and the watcher come from the create); E and F are bystanders on the other end
+    // of D's relations, and rows of another `*_type` with D's id must survive.
     sqlx::query(&format!(
         "INSERT INTO role_permissions (role_id, permission) VALUES ({ROLE_A}, 'delete_work_packages')"
     ))
@@ -3989,39 +3996,200 @@ async fn delete_step(pool: &PgPool, verify: &PgPool, t: &mut Tally) {
     let d = create_plain(&store, &caller_a, "D to delete", None)
         .await
         .expect("D is created");
-    let frozen = (row_json(&verify, d).await, journal_state(&verify, d).await);
+    let e = create_plain(&store, &caller_a, "E follows D", None)
+        .await
+        .expect("E is created");
+    let f = create_plain(&store, &caller_a, "D follows F", None)
+        .await
+        .expect("F is created");
+    seed_delete_dependents(&pool, d, e, f).await;
+    let data_ids: Vec<i64> = journals(&verify, d)
+        .await
+        .iter()
+        .map(|j| j.data_id)
+        .collect();
+    assert_eq!(data_ids.len(), 1, "D has its creation journal");
+    let frozen = (
+        row_json(&verify, d).await,
+        journal_state(&verify, d).await,
+        dependent_state(&verify, d).await,
+        data_rows(&verify, &data_ids).await,
+    );
     assert!(frozen.0.is_some(), "D is committed");
+    assert_eq!(
+        (
+            frozen.2.watchers.len(),
+            frozen.2.relations.len(),
+            frozen.2.time_entries.len(),
+            frozen.2.attachments.len(),
+            frozen.3
+        ),
+        (1, 2, 1, 1, 1),
+        "D has a watcher, two relations, a time entry, an attachment and a journal data row"
+    );
+    let bystanders = (
+        journal_state(&verify, e).await,
+        watcher_users(&verify, e).await,
+        count(&verify, "SELECT count(*) FROM time_entries").await,
+    );
     let failed = store
         .rec_delete_then(&caller_a, d, Some("SELECT 1 / 0"))
         .await;
     assert!(matches!(failed, Err(MutationError::Store(_))), "{failed:?}");
     assert_eq!(
-        (row_json(&verify, d).await, journal_state(&verify, d).await),
+        (
+            row_json(&verify, d).await,
+            journal_state(&verify, d).await,
+            dependent_state(&verify, d).await,
+            data_rows(&verify, &data_ids).await,
+        ),
         frozen,
-        "a failure after the DELETE leaves D and its journals untouched"
+        "a failure after the DELETE leaves D, its journals, data rows, watcher, relations, time \
+         entry and attachment untouched"
     );
-    t.rows += 2;
+    t.rows += 4;
     store
         .rec_delete_then(&caller_a, d, Some("SELECT 1"))
         .await
         .expect("the control commits");
     assert_eq!(row_json(&verify, d).await, None, "the control deleted D");
-    // Not yet ported (delete slice 2): Ruby destroys the journals (`acts_as_journalized`) and
-    // the watchers (`acts_as_watchable`) with the work package. Here they stay behind; this
-    // pins it so the cascade port has to change it.
     assert_eq!(
         journals(&verify, d).await.len(),
-        1,
-        "D's journal is left behind"
+        0,
+        "D's journals are destroyed with it (`acts_as_journalized`, `dependent: :destroy`)"
     );
     assert_eq!(
-        watcher_users(&verify, d).await.len(),
-        1,
-        "D's watcher is left behind"
+        data_rows(&verify, &data_ids).await,
+        0,
+        "and so are their `work_package_journals` data rows (`Journal belongs_to :data, dependent: :destroy`)"
     );
-    t.rows += 3;
+    let gone = dependent_state(&verify, d).await;
+    assert!(gone.watchers.is_empty(), "D's watcher is deleted");
+    assert!(
+        gone.relations.is_empty(),
+        "both relations, `E follows D` and `D follows F`, are destroyed"
+    );
+    assert!(gone.time_entries.is_empty(), "D's time entry is deleted");
+    assert!(gone.attachments.is_empty(), "D's attachment is destroyed");
+    assert_eq!(
+        (
+            journal_state(&verify, e).await,
+            watcher_users(&verify, e).await,
+            count(&verify, "SELECT count(*) FROM time_entries").await,
+        ),
+        (bystanders.0, bystanders.1, bystanders.2 - 1),
+        "E keeps its journal and watcher; only D's time entry went"
+    );
+    assert!(
+        row_json(&verify, e).await.is_some() && row_json(&verify, f).await.is_some(),
+        "the bystanders E and F are not deleted"
+    );
+    assert_eq!(
+        count(
+            &verify,
+            &format!(
+                "SELECT (SELECT count(*) FROM watchers WHERE watchable_type = 'Project' \
+                         AND watchable_id = {d}) \
+                      + (SELECT count(*) FROM attachments WHERE container_type = 'Project' \
+                         AND container_id = {d})"
+            )
+        )
+        .await,
+        2,
+        "a watcher and an attachment of another type with D's id survive"
+    );
+    t.rows += 9;
     capture::end_step(&verify, 15, "a delete is one unit of work").await;
     t.steps += 1;
+}
+
+/// Rows that hang off a work package and are removed with it, as JSON text per table.
+#[derive(Debug, PartialEq)]
+struct DependentState {
+    watchers: Vec<String>,
+    relations: Vec<String>,
+    time_entries: Vec<String>,
+    attachments: Vec<String>,
+}
+
+async fn dependent_state(verify: &PgPool, id: i64) -> DependentState {
+    async fn rows(verify: &PgPool, sql: &str, id: i64) -> Vec<String> {
+        sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_all(verify)
+            .await
+            .expect("dependent rows")
+    }
+    DependentState {
+        watchers: rows(
+            verify,
+            "SELECT row_to_json(w)::text FROM watchers w \
+             WHERE watchable_type = 'WorkPackage' AND watchable_id = $1 ORDER BY id",
+            id,
+        )
+        .await,
+        relations: rows(
+            verify,
+            "SELECT row_to_json(r)::text FROM relations r \
+             WHERE from_id = $1 OR to_id = $1 ORDER BY id",
+            id,
+        )
+        .await,
+        time_entries: rows(
+            verify,
+            "SELECT row_to_json(t)::text FROM time_entries t WHERE work_package_id = $1 ORDER BY id",
+            id,
+        )
+        .await,
+        attachments: rows(
+            verify,
+            "SELECT row_to_json(a)::text FROM attachments a \
+             WHERE container_type = 'WorkPackage' AND container_id = $1 ORDER BY id",
+            id,
+        )
+        .await,
+    }
+}
+
+/// How many of the `work_package_journals` rows `ids` still exist.
+async fn data_rows(verify: &PgPool, ids: &[i64]) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM work_package_journals WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_one(verify)
+        .await
+        .expect("journal data rows")
+}
+
+/// Give work package `d` a relation in each direction (`e` follows `d`, `d` follows `f`), a time
+/// entry, an attachment, and put the same on `e` or under another `*_type` as decoys that a delete
+/// of `d` must not touch.
+async fn seed_delete_dependents(pool: &PgPool, d: i64, e: i64, f: i64) {
+    let statements = [
+        format!(
+            "INSERT INTO relations (from_id, to_id, relation_type, lag) VALUES \
+             ({e}, {d}, 'follows', 0), ({d}, {f}, 'follows', 0)"
+        ),
+        format!(
+            "INSERT INTO time_entries (project_id, user_id, work_package_id, hours, activity_id, \
+                                       spent_on, tyear, tmonth, tweek) VALUES \
+             ({TARGET_PROJECT}, {USER_A}, {d}, 1.5, 1, '2026-03-02', 2026, 3, 10), \
+             ({TARGET_PROJECT}, {USER_A}, {e}, 2.5, 1, '2026-03-02', 2026, 3, 10)"
+        ),
+        format!(
+            "INSERT INTO attachments (container_id, container_type, filename, disk_filename, \
+                                      author_id) VALUES \
+             ({d}, 'WorkPackage', 'd.txt', 'd.disk', {USER_A}), \
+             ({d}, 'Project', 'p.txt', 'p.disk', {USER_A})"
+        ),
+        format!(
+            "INSERT INTO watchers (watchable_type, watchable_id, user_id) VALUES \
+             ('Project', {d}, {USER_A})"
+        ),
+    ];
+    for s in statements {
+        sqlx::query(&s).execute(pool).await.expect("delete fixture");
+        capture::fixture("seed", serde_json::json!({ "sql": s }));
+    }
 }
 
 /// Create a work package of project 5 under `parent` with the given hours (and status) through the
