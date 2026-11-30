@@ -5,9 +5,9 @@
 use op_contracts::base::UserContext;
 use op_core::traits::Id;
 
-use super::set_attributes::{ProjectEntity, SetAttributesService};
-use super::ProjectParams;
 use crate::result::ServiceResult;
+use super::set_attributes::{SetAttributesService, ProjectEntity};
+use super::ProjectParams;
 
 /// Service for updating projects
 ///
@@ -160,7 +160,8 @@ mod tests {
         let project = create_existing_project();
         let service = UpdateProjectService::new(&user);
 
-        let params = ProjectParams::new().with_name("Updated Name");
+        let params = ProjectParams::new()
+            .with_name("Updated Name");
 
         let result = service.call(project, params);
         assert!(result.is_success());
@@ -196,7 +197,8 @@ mod tests {
         let project = ProjectEntity::new(); // No ID = new
         let service = UpdateProjectService::new(&user);
 
-        let params = ProjectParams::new().with_name("Should Fail");
+        let params = ProjectParams::new()
+            .with_name("Should Fail");
 
         let result = service.call(project, params);
         assert!(result.is_failure());
@@ -212,7 +214,8 @@ mod tests {
         let project = create_existing_project();
         let service = UpdateProjectService::new(&user);
 
-        let params = ProjectParams::new().with_name("Unauthorized Update");
+        let params = ProjectParams::new()
+            .with_name("Unauthorized Update");
 
         let result = service.call(project, params);
         assert!(result.is_failure());
@@ -225,7 +228,8 @@ mod tests {
         project.active = true;
         let service = UpdateProjectService::new(&user);
 
-        let params = ProjectParams::new().with_active(false);
+        let params = ProjectParams::new()
+            .with_active(false);
 
         let result = service.call(project, params);
         assert!(result.is_success());
@@ -240,7 +244,8 @@ mod tests {
         let project = create_existing_project();
         let service = UpdateProjectService::new(&user);
 
-        let params = ProjectParams::new().with_parent_id(50);
+        let params = ProjectParams::new()
+            .with_parent_id(50);
 
         let result = service.call(project, params);
         assert!(result.is_success());
@@ -255,7 +260,8 @@ mod tests {
         let project = create_existing_project();
         let service = UpdateProjectService::without_notifications(&user);
 
-        let params = ProjectParams::new().with_name("Silent Update");
+        let params = ProjectParams::new()
+            .with_name("Silent Update");
 
         let result = service.call(project, params);
         assert!(result.is_success());

@@ -5,9 +5,9 @@
 use op_contracts::base::UserContext;
 use op_core::traits::Id;
 
-use super::set_attributes::{status, SetAttributesService, UserEntity};
-use super::UserParams;
 use crate::result::ServiceResult;
+use super::set_attributes::{SetAttributesService, UserEntity, status};
+use super::UserParams;
 
 /// Service for creating users
 ///

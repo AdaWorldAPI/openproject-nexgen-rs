@@ -7,14 +7,14 @@
 //! - app/services/projects/set_attributes_service.rb
 
 mod create;
+mod update;
 mod delete;
 mod set_attributes;
-mod update;
 
 pub use create::CreateProjectService;
+pub use update::UpdateProjectService;
 pub use delete::DeleteProjectService;
 pub use set_attributes::{ProjectEntity, SetAttributesService};
-pub use update::UpdateProjectService;
 
 /// Project service params
 #[derive(Debug, Clone, Default)]

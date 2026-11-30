@@ -74,8 +74,7 @@ pub trait WriteService<T> {
     type Params;
 
     /// Set attributes on the entity from params
-    fn set_attributes(&self, entity: &mut T, params: &Self::Params)
-        -> Result<(), ValidationErrors>;
+    fn set_attributes(&self, entity: &mut T, params: &Self::Params) -> Result<(), ValidationErrors>;
 
     /// Validate the entity
     fn validate(&self, entity: &T) -> Result<(), ValidationErrors>;
@@ -194,8 +193,7 @@ pub trait AsyncWriteService<T>: Send + Sync {
     type Params: Send + Sync;
 
     /// Set attributes on the entity from params
-    fn set_attributes(&self, entity: &mut T, params: &Self::Params)
-        -> Result<(), ValidationErrors>;
+    fn set_attributes(&self, entity: &mut T, params: &Self::Params) -> Result<(), ValidationErrors>;
 
     /// Validate the entity
     fn validate(&self, entity: &T) -> Result<(), ValidationErrors>;

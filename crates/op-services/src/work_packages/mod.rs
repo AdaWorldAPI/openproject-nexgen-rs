@@ -7,16 +7,16 @@
 //! - app/services/work_packages/set_attributes_service.rb
 
 mod create;
+mod update;
 mod delete;
+mod set_attributes;
 pub mod mutation;
 pub mod scheduling;
-mod set_attributes;
-mod update;
 
 pub use create::CreateWorkPackageService;
+pub use update::UpdateWorkPackageService;
 pub use delete::DeleteWorkPackageService;
 pub use set_attributes::SetAttributesService;
-pub use update::UpdateWorkPackageService;
 
 /// Work package service params
 #[derive(Debug, Clone, Default)]
@@ -80,11 +80,7 @@ impl WorkPackageParams {
         self
     }
 
-    pub fn with_dates(
-        mut self,
-        start_date: chrono::NaiveDate,
-        due_date: chrono::NaiveDate,
-    ) -> Self {
+    pub fn with_dates(mut self, start_date: chrono::NaiveDate, due_date: chrono::NaiveDate) -> Self {
         self.start_date = Some(start_date);
         self.due_date = Some(due_date);
         self

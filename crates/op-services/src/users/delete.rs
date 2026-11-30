@@ -5,8 +5,8 @@
 use op_contracts::base::{Contract, UserContext};
 use op_contracts::users::{DeleteUserContract, DeleteUserData};
 
-use super::set_attributes::UserEntity;
 use crate::result::ServiceResult;
+use super::set_attributes::UserEntity;
 
 /// Service for deleting users
 ///
@@ -108,7 +108,7 @@ impl<'a, U: UserContext> DeleteUserService<'a, U> {
         // Create delete data - in real implementation, these would be fetched from database
         let delete_data = DeleteUserData {
             id: user_id,
-            is_builtin: false,     // Would be looked up from database
+            is_builtin: false, // Would be looked up from database
             work_package_count: 0, // Would be counted from database
         };
 

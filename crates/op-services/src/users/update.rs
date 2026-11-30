@@ -5,9 +5,9 @@
 use op_contracts::base::UserContext;
 use op_core::traits::Id;
 
+use crate::result::ServiceResult;
 use super::set_attributes::{SetAttributesService, UserEntity};
 use super::UserParams;
-use crate::result::ServiceResult;
 
 /// Service for updating users
 ///
@@ -39,7 +39,11 @@ impl<'a, U: UserContext> UpdateUserService<'a, U> {
     }
 
     /// Execute the update operation
-    pub fn call(self, user_entity: UserEntity, params: UserParams) -> ServiceResult<UserEntity> {
+    pub fn call(
+        self,
+        user_entity: UserEntity,
+        params: UserParams,
+    ) -> ServiceResult<UserEntity> {
         // Ensure we're updating an existing user
         if user_entity.id.is_none() {
             return ServiceResult::failure_with_base_error("Cannot update a new user");
@@ -175,7 +179,8 @@ mod tests {
         let user_entity = create_existing_user();
         let service = UpdateUserService::new(&user);
 
-        let params = UserParams::new().with_firstname("Updated");
+        let params = UserParams::new()
+            .with_firstname("Updated");
 
         let result = service.call(user_entity, params);
         assert!(result.is_success());
@@ -211,7 +216,8 @@ mod tests {
         let user_entity = UserEntity::new(); // No ID = new
         let service = UpdateUserService::new(&user);
 
-        let params = UserParams::new().with_firstname("Should Fail");
+        let params = UserParams::new()
+            .with_firstname("Should Fail");
 
         let result = service.call(user_entity, params);
         assert!(result.is_failure());
@@ -228,7 +234,8 @@ mod tests {
         user_entity.id = Some(100); // Same ID as current user
         let service = UpdateUserService::new(&user);
 
-        let params = UserParams::new().with_firstname("Self Updated");
+        let params = UserParams::new()
+            .with_firstname("Self Updated");
 
         let result = service.call(user_entity, params);
         // This will fail because the contract requires admin for user creation/update
@@ -246,7 +253,8 @@ mod tests {
         let user_entity = create_existing_user(); // ID is 100
         let service = UpdateUserService::new(&user);
 
-        let params = UserParams::new().with_firstname("Unauthorized Update");
+        let params = UserParams::new()
+            .with_firstname("Unauthorized Update");
 
         let result = service.call(user_entity, params);
         assert!(result.is_failure());
@@ -258,7 +266,8 @@ mod tests {
         let user_entity = create_existing_user();
         let service = UpdateUserService::without_notifications(&user);
 
-        let params = UserParams::new().with_firstname("Silent Update");
+        let params = UserParams::new()
+            .with_firstname("Silent Update");
 
         let result = service.call(user_entity, params);
         assert!(result.is_success());

@@ -696,9 +696,10 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
         }
         Err(_) => false,
     };
-    let may_delete = mutation::authorize_delete(&PageStore(store), &caller, id)
-        .await
-        .is_ok();
+    let may_delete = !matches!(caller, mutation::Caller::Anonymous { .. })
+        && mutation::authorize_delete(&PageStore(store), &caller, id)
+            .await
+            .is_ok();
     let edit_href = format!("/work_packages/{id}/edit");
     let delete_href = format!("/work_packages/{id}/delete");
     toolbar(&[
@@ -2031,6 +2032,9 @@ fn delete_error_page(e: MutationError, id: i64) -> Response {
 /// Core of [`work_package_delete_form`], generic over the store.
 async fn delete_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> Response {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    if matches!(caller, mutation::Caller::Anonymous { .. }) {
+        return forbidden(SIGN_IN_TO_EDIT);
+    }
     let wp = match mutation::authorize_delete(&PageStore(store), &caller, id).await {
         Ok(ticket) => ticket.existing().clone(),
         Err(e) => return delete_error_page(e, id),
@@ -2092,6 +2096,12 @@ async fn delete_core<S: DeleteStore>(
     form: &HashMap<String, String>,
 ) -> Response {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    // The anonymous caller never deletes, demo posture or not (decision 0001 §2): a deletion
+    // the history cannot attribute is not applied. The JSON API refuses it the same way
+    // (`verified_caller`) before reaching the boundary.
+    if matches!(caller, mutation::Caller::Anonymous { .. }) {
+        return forbidden(SIGN_IN_TO_EDIT);
+    }
     let ticket = match mutation::authorize_delete(store, &caller, id).await {
         Ok(ticket) => ticket,
         Err(e) => return delete_error_page(e, id),

@@ -5,8 +5,8 @@
 use op_contracts::base::{Contract, UserContext};
 use op_contracts::projects::{DeleteProjectContract, DeleteProjectData};
 
-use super::set_attributes::ProjectEntity;
 use crate::result::ServiceResult;
+use super::set_attributes::ProjectEntity;
 
 /// Service for deleting (archiving or destroying) projects
 ///
@@ -113,7 +113,7 @@ impl<'a, U: UserContext> DeleteProjectService<'a, U> {
         // Create delete data - in real implementation, these would be fetched from database
         let delete_data = DeleteProjectData {
             id: project_id,
-            has_children: false,   // Would be looked up from database
+            has_children: false,  // Would be looked up from database
             work_package_count: 0, // Would be counted from database
         };
 

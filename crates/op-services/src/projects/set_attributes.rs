@@ -7,8 +7,8 @@ use op_contracts::projects::{CreateProjectContract, ProjectData};
 use op_core::error::ValidationErrors;
 use op_core::traits::Id;
 
-use super::ProjectParams;
 use crate::result::ServiceResult;
+use super::ProjectParams;
 
 /// Project entity for service operations
 #[derive(Debug, Clone, Default)]

@@ -7,14 +7,14 @@
 //! - app/services/users/set_attributes_service.rb
 
 mod create;
+mod update;
 mod delete;
 mod set_attributes;
-mod update;
 
 pub use create::CreateUserService;
+pub use update::UpdateUserService;
 pub use delete::DeleteUserService;
 pub use set_attributes::{SetAttributesService, UserEntity};
-pub use update::UpdateUserService;
 
 /// Parameters for user operations
 #[derive(Debug, Clone, Default)]

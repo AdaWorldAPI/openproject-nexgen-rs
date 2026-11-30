@@ -6,8 +6,8 @@ use op_contracts::base::{Contract, UserContext};
 use op_contracts::work_packages::{DeleteWorkPackageContract, DeleteWorkPackageData};
 use op_core::traits::Id;
 
-use super::set_attributes::WorkPackageEntity;
 use crate::result::ServiceResult;
+use super::set_attributes::WorkPackageEntity;
 
 /// Service for deleting work packages
 ///
