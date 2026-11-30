@@ -3,7 +3,7 @@
 //! Mirrors: app/models/project.rb
 //! Table: projects
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use op_core::traits::{Entity, Id, Identifiable, Timestamped, HalRepresentable};
 use serde::{Deserialize, Serialize};
 use validator::Validate;

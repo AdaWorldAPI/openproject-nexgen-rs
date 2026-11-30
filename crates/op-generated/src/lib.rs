@@ -34,4 +34,8 @@
 //! here to make hand-written code more convenient; only the generator
 //! output's own compile errors justify one.
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generated constructors take one argument per column"
+)]
 pub mod generated;

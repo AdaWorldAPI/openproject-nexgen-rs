@@ -20,7 +20,7 @@ use validator::Validate;
 ///   validates :name, presence: true, uniqueness: true
 /// end
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub id: Option<Id>,
@@ -53,23 +53,6 @@ pub struct Status {
 
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
-}
-
-impl Default for Status {
-    fn default() -> Self {
-        Self {
-            id: None,
-            name: String::new(),
-            is_closed: false,
-            is_default: false,
-            is_readonly: false,
-            position: 0,
-            default_done_ratio: None,
-            color_id: None,
-            created_at: None,
-            updated_at: None,
-        }
-    }
 }
 
 impl Identifiable for Status {

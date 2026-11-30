@@ -55,7 +55,7 @@ use crate::{FieldDefinition, IndexDefinition, Kind, TableDefinition};
 /// Lift one canonical [`Class`] into a typed [`TableDefinition`].
 ///
 /// See the module doc for the field/edge mapping. Pure; no I/O. Stable
-/// + deterministic: the same `Class` always renders the same
+/// and deterministic: the same `Class` always renders the same
 /// `TableDefinition`.
 #[must_use]
 pub fn class_to_table(class: &Class) -> TableDefinition {

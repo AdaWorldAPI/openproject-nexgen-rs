@@ -1,6 +1,6 @@
 //! Common types used throughout OpenProject RS
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 /// Formattable text (plain text or markdown with HTML output)

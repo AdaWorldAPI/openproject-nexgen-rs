@@ -195,6 +195,10 @@ impl Kind {
 }
 
 impl ToSql for Kind {
+    #[expect(
+        clippy::only_used_in_recursion,
+        reason = "the trait signature fixes `fmt`; only the Option arm forwards it"
+    )]
     fn fmt_sql(&self, f: &mut String, fmt: SqlFormat) {
         match self {
             Self::Any => f.push_str("any"),

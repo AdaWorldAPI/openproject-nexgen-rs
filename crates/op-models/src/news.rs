@@ -45,7 +45,7 @@ use validator::Validate;
 ///   acts_as_watchable
 /// end
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, Validate)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, sqlx::FromRow, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct News {
     pub id: Option<Id>,
@@ -76,22 +76,6 @@ pub struct News {
 
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
-}
-
-impl Default for News {
-    fn default() -> Self {
-        Self {
-            id: None,
-            project_id: None,
-            title: String::new(),
-            summary: None,
-            description: None,
-            author_id: 0,
-            comments_count: 0,
-            created_at: None,
-            updated_at: None,
-        }
-    }
 }
 
 impl Identifiable for News {
