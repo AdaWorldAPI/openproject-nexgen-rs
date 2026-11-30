@@ -2440,28 +2440,30 @@ fn wp_nav_tree(
 ) {
     let ids: std::collections::HashSet<i64> = members.iter().map(|w| w.id).collect();
     let visited: std::cell::RefCell<std::collections::HashSet<i64>> = std::cell::RefCell::default();
-
-    // An item contains the selection when it is the selected one or an ancestor.
-    let contains_selected = |start: i64| -> bool {
-        let Some(sel) = open else { return false };
-        let mut cur = Some(sel);
-        let mut hops = 0;
-        while let Some(id) = cur {
-            if id == start {
-                return true;
-            }
-            hops += 1;
-            if hops > members.len() {
-                return false;
-            }
-            cur = members
-                .iter()
-                .find(|w| w.id == id)
-                .and_then(|w| w.parent_id)
-                .filter(|p| ids.contains(p));
+    // Built once: each listed parent's children in list order, and the selection's
+    // ancestor chain (bounded by the list size, so a cycle cannot loop).
+    let by_id: std::collections::HashMap<i64, &op_db::work_packages::WorkPackageRow> =
+        members.iter().map(|w| (w.id, *w)).collect();
+    let mut kids: std::collections::HashMap<i64, Vec<&op_db::work_packages::WorkPackageRow>> =
+        std::collections::HashMap::new();
+    for w in members {
+        if let Some(p) = w.parent_id.filter(|p| ids.contains(p)) {
+            kids.entry(p).or_default().push(w);
         }
-        false
-    };
+    }
+    let mut on_path: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut cur = open.filter(|o| ids.contains(o));
+    while let Some(id) = cur {
+        if !on_path.insert(id) {
+            break;
+        }
+        cur = by_id
+            .get(&id)
+            .and_then(|w| w.parent_id)
+            .filter(|p| ids.contains(p));
+    }
+    // An item contains the selection when it is the selected one or an ancestor.
+    let contains_selected = |start: i64| on_path.contains(&start);
 
     // Depth-first with an explicit stack, so a deep or cyclic chain cannot
     // overflow the call stack.
@@ -2471,11 +2473,15 @@ fn wp_nav_tree(
             if !visited.borrow_mut().insert(w.id) {
                 continue;
             }
-            let children: Vec<&op_db::work_packages::WorkPackageRow> = members
-                .iter()
-                .copied()
-                .filter(|c| c.parent_id == Some(w.id) && !visited.borrow().contains(&c.id))
-                .collect();
+            let children: Vec<&op_db::work_packages::WorkPackageRow> = kids
+                .get(&w.id)
+                .map(|v| {
+                    v.iter()
+                        .copied()
+                        .filter(|c| !visited.borrow().contains(&c.id))
+                        .collect()
+                })
+                .unwrap_or_default();
             let selected = open == Some(w.id);
             let icon = if children.is_empty() {
                 "📄"
@@ -3423,7 +3429,7 @@ fn page_shell_with_at(
 /// the right zone is the 70px rail (`data-region="rail"`, empty for now).
 fn page_shell_duo_at(current: &str, title: &str, plane_one: &str, plane_two: &str) -> String {
     let planes = format!(
-        "<div class=\"plane\" data-plane=\"1\">{plane_one}</div>\
+        "<main class=\"plane\" data-plane=\"1\">{plane_one}</main>\
          <div class=\"plane\" data-plane=\"2\">{plane_two}</div>"
     );
     page_shell_core(
@@ -4070,15 +4076,59 @@ mod tests {
         assert!(parent < child, "{nav}");
         assert!(nav.contains("data-depth=\"0\" style=\"padding-left: 0rem\"><a href=\"/work_packages?open=101\">📁 #101"), "{nav}");
         assert!(nav.contains("data-depth=\"1\" style=\"padding-left: 1.25rem\"><a href=\"/work_packages?open=103\">📄 #103"), "{nav}");
-        // The child sits between its parent and the next root, not after Alpha's.
-        let other = nav.find("#102 Alpha task").expect("other listed");
-        assert!(child < other || other < parent, "{nav}");
+        // The child sits between its parent and the parent folder's next root.
+        let mut rows = dual_rows();
+        rows.push(work_package(106, "Second root", 10, 1, 0));
+        let (nav2, _) = dual_planes(&rows, &GLOBAL, None, None);
+        let (p2, c2, r2) = (
+            nav2.find("#101 Parent task").unwrap(),
+            nav2.find("#103 Child task").unwrap(),
+            nav2.find("#106 Second root").unwrap(),
+        );
+        assert!(
+            (p2 < c2 && c2 < r2) || (r2 < p2 && p2 < c2),
+            "the child follows its parent directly: {nav2}"
+        );
+        assert!(
+            !(p2 < r2 && r2 < c2),
+            "another root sits between parent and child: {nav2}"
+        );
         assert!(!nav.contains("Finished task"), "{nav}");
         // A parent outside the list (closed, other project) makes the child a root.
         let mut orphan = work_package(105, "Orphan", 10, 1, 0);
         orphan.parent_id = Some(104);
         let (nav, _) = dual_planes(&[orphan], &GLOBAL, None, None);
         assert!(nav.contains("data-depth=\"0\""), "{nav}");
+    }
+
+    /// A parent cycle (a -> b -> a) and a self-parent neither hang nor drop or
+    /// repeat a work package: each is listed exactly once.
+    #[test]
+    fn a_parent_cycle_lists_every_work_package_exactly_once() {
+        let mut a = work_package(201, "Cycle A", 10, 1, 0);
+        let mut b = work_package(202, "Cycle B", 10, 1, 0);
+        let mut c = work_package(203, "Self parent", 10, 1, 0);
+        a.parent_id = Some(202);
+        b.parent_id = Some(201);
+        c.parent_id = Some(203);
+        let rows = vec![a, b, c, work_package(204, "Plain", 10, 1, 0)];
+        for open in [None, Some(201), Some(203)] {
+            let (nav, _) = dual_planes(&rows, &GLOBAL, open, None);
+            for id in [201, 202, 203, 204] {
+                assert_eq!(nav.matches(&format!("#{id} ")).count(), 1, "#{id}: {nav}");
+            }
+        }
+    }
+
+    /// Subjects and status names are escaped in both planes.
+    #[test]
+    fn the_navigator_and_overview_escape_names() {
+        let rows = vec![work_package(301, "<script>x</script>", 10, 1, 0)];
+        let (nav, overview) = dual_planes(&rows, &GLOBAL, None, None);
+        assert!(!nav.contains("<script>"), "{nav}");
+        assert!(nav.contains("&lt;script&gt;"), "{nav}");
+        let (_, detail) = dual_planes(&rows, &GLOBAL, Some(301), None);
+        assert!(!detail.contains("<script>") && !overview.contains("<script>"), "{detail}");
     }
 
     /// `?open=<id>` puts that work package's detail in the right pane and marks
