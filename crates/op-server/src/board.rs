@@ -38,6 +38,7 @@ use op_db::{
 };
 
 use crate::health::AppState;
+use crate::i18n;
 
 pub mod desk_views;
 pub mod wp_tabs;
@@ -339,25 +340,29 @@ pub fn bases_bucket_roundtrip() -> bool {
 /// Human caption for a basis field name — mirrors the captions the
 /// hand-listed `RenderColumn` vecs used to carry verbatim.
 fn caption_for(name: &str) -> &'static str {
+    use crate::i18n::{t, tl};
     match name {
-        "subject" => "Subject",
-        "project" => "Project",
-        "status" | "status_id" => "Status",
-        "type" | "type_id" => "Type",
-        "priority" | "priority_id" => "Priority",
-        "author" => "Author",
-        "assignee" | "assigned_to_id" => "Assignee",
-        "start_date" => "Start date",
-        "due_date" => "Due date",
-        "estimated_hours" => "Estimated hours",
-        "done_ratio" => "% Done",
-        "description" => "Description",
-        "lock_version" => "Lock version",
-        "name" => "Name",
-        "identifier" => "Identifier",
-        "public" => "Public",
-        "active" => "Active",
-        "created_at" => "Created",
+        "subject" => t("attributes.subject"),
+        "project" => t("attributes.project"),
+        "status" | "status_id" => t("attributes.status"),
+        "type" | "type_id" => t("attributes.type"),
+        "priority" | "priority_id" => t("attributes.priority"),
+        "author" => t("attributes.author"),
+        "assignee" | "assigned_to_id" => t("attributes.assigned_to"),
+        "start_date" => t("attributes.start_date"),
+        // The port's English differs from `en.yml` ("Finish date", "Work",
+        // "% Complete", "Created on"); English keeps the port's word.
+        "due_date" => tl("attributes.due_date", "Due date"),
+        "estimated_hours" => tl("attributes.estimated_hours", "Estimated hours"),
+        "done_ratio" => tl("activerecord.attributes.work_package.done_ratio", "% Done"),
+        "description" => t("attributes.description"),
+        "lock_version" => t("attributes.lock_version"),
+        "name" => t("attributes.name"),
+        "identifier" => t("activerecord.attributes.project.identifier"),
+        "public" => t("attributes.public"),
+        "active" => t("attributes.active"),
+        "created_at" => tl("attributes.created_at", "Created"),
+        // No OpenProject key says "Work items" or "Field".
         "work_items" => "Work items",
         _ => "Field",
     }
@@ -595,7 +600,7 @@ fn render_board(
     let class_id = canonical_concept_id(&concept).unwrap_or(0);
 
     render_list(
-        "Work packages",
+        i18n::t("label_work_package_plural"),
         class_id,
         &concept,
         &inline_columns,
@@ -640,18 +645,42 @@ fn not_connected_page(title: &str, subject: &str) -> Html<String> {
 }
 
 /// A small breadcrumb back to the board, prepended above every detail page.
-const BREADCRUMB: &str = "<p class=\"breadcrumb\"><a href=\"/\">← Board</a></p>";
+fn breadcrumb() -> String {
+    format!(
+        "<p class=\"breadcrumb\"><a href=\"/\">{}</a></p>",
+        back_to_board()
+    )
+}
+
+/// `Edit work package #12` (`label_work_package_edit`, which takes the name).
+fn wp_edit_title(id: i64) -> String {
+    i18n::interp(
+        i18n::t("label_work_package_edit"),
+        &[("name", &format!("#{id}"))],
+    )
+}
+
+/// `Edit project #12` (the words of `permission_edit_project`).
+fn project_edit_title(id: i64) -> String {
+    format!("{} #{id}", i18n::t("permission_edit_project"))
+}
+
+/// The "← Board" back link text.
+fn back_to_board() -> String {
+    format!("← {}", esc(crate::i18n::t("boards.label_board")))
+}
 
 /// Breadcrumb, plus an "Edit" link to the render-bake `HtmlForm` edit route
 /// when the caller may edit the record. The link is shown exactly when the
 /// edit form would open (the same authorization), so it never leads to a 403.
 #[cfg(test)]
 fn detail_toolbar(edit_href: Option<&str>) -> String {
-    toolbar(&[edit_href.map(|h| ("✎ Edit", h, "edit-link"))])
+    let edit = format!("✎ {}", i18n::t("button_edit"));
+    toolbar(&[edit_href.map(|h| (edit.as_str(), h, "edit-link"))])
 }
 
 /// Breadcrumb plus each present `(label, href, class)` action link, in order.
-/// With no action present it is exactly [`BREADCRUMB`].
+/// With no action present it is exactly [`breadcrumb`].
 fn toolbar(actions: &[Option<(&str, &str, &str)>]) -> String {
     toolbar_with(actions, "")
 }
@@ -673,12 +702,18 @@ fn toolbar_with(actions: &[Option<(&str, &str, &str)>], extra: &str) -> String {
         })
         .collect();
     if !extra.is_empty() {
-        return format!("<div class=\"breadcrumb\"><a href=\"/\">← Board</a>{links}{extra}</div>");
+        return format!(
+            "<div class=\"breadcrumb\"><a href=\"/\">{}</a>{links}{extra}</div>",
+            back_to_board()
+        );
     }
     if links.is_empty() {
-        return BREADCRUMB.to_string();
+        return breadcrumb();
     }
-    format!("<p class=\"breadcrumb\"><a href=\"/\">← Board</a>{links}</p>")
+    format!(
+        "<p class=\"breadcrumb\"><a href=\"/\">{}</a>{links}</p>",
+        back_to_board()
+    )
 }
 
 /// The order a `?sort=<column>:asc|desc` query asks for on `column`
@@ -742,13 +777,29 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
         Some((form, fresh)) => (form, fresh),
         None => (String::new(), None),
     };
+    let edit_label = format!("✎ {}", i18n::t("button_edit"));
+    let child_label = format!(
+        "+ {}",
+        i18n::tl(
+            "work_package_relations_tab.relations.new_child",
+            "Create child"
+        )
+    );
     DetailToolbar {
         html: toolbar_with(
             &[
-                may_edit.then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
-                may_copy.then_some(("Duplicate", copy_href.as_str(), "duplicate-link")),
-                may_add_child.then_some(("+ Create child", child_href.as_str(), "new-link")),
-                may_delete.then_some(("Delete", delete_href.as_str(), "delete-link")),
+                may_edit.then_some((edit_label.as_str(), edit_href.as_str(), "edit-link")),
+                may_copy.then_some((
+                    i18n::t("button_duplicate"),
+                    copy_href.as_str(),
+                    "duplicate-link",
+                )),
+                may_add_child.then_some((child_label.as_str(), child_href.as_str(), "new-link")),
+                may_delete.then_some((
+                    i18n::t("button_delete"),
+                    delete_href.as_str(),
+                    "delete-link",
+                )),
             ],
             &watch_form,
         ),
@@ -826,9 +877,9 @@ async fn watch_form<S: WpStore>(
     };
     let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
     let (action, label) = if watching {
-        ("unwatch", "Unwatch")
+        ("unwatch", i18n::t("button_unwatch"))
     } else {
-        ("watch", "Watch")
+        ("watch", i18n::t("button_watch"))
     };
     let form = format!(
         " · <form method=\"post\" action=\"/work_packages/{id}/{action}\" class=\"watch-form\">\
@@ -1012,14 +1063,14 @@ async fn rail_tools<S: WpStore>(
         if may_edit {
             tools.push(RailTool {
                 icon: "✏️",
-                label: "Edit",
+                label: i18n::t("button_edit"),
                 href: format!("/work_packages/{id}/edit"),
             });
         }
         if may_delete {
             tools.push(RailTool {
                 icon: "🗑️",
-                label: "Delete",
+                label: i18n::t("button_delete"),
                 href: format!("/work_packages/{id}/delete"),
             });
         }
@@ -1043,7 +1094,7 @@ async fn rail_tools<S: WpStore>(
         if may_add {
             tools.push(RailTool {
                 icon: "➕",
-                label: "New work package",
+                label: i18n::t("label_work_package_new"),
                 href,
             });
         }
@@ -1112,10 +1163,12 @@ fn project_toolbar(row: &ProjectRow, principal: Option<&Principal>, ctx: &WriteC
     );
     let edit_href = format!("/projects/{}/edit", row.id);
     let new_href = format!("/work_packages/new?project_id={}", row.id);
+    let edit_label = format!("✎ {}", i18n::t("button_edit"));
+    let new_label = format!("+ {}", i18n::t("label_work_package_new"));
     toolbar(&[
-        may(EDIT_PROJECT).then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
+        may(EDIT_PROJECT).then_some((edit_label.as_str(), edit_href.as_str(), "edit-link")),
         (signed_in && may(ADD_WORK_PACKAGES)).then_some((
-            "+ New work package",
+            new_label.as_str(),
             new_href.as_str(),
             "new-link",
         )),
@@ -1230,7 +1283,11 @@ pub async fn work_package_detail(
     let resp = private_no_store(
         Html(page_shell_at(
             "/",
-            &format!("Work package #{id} — {}", esc(&wp.subject)),
+            &format!(
+                "{} #{id} — {}",
+                i18n::t("label_work_package"),
+                esc(&wp.subject)
+            ),
             &format!(
                 "{}<main>{}{}{fragment}</main>",
                 toolbar.html,
@@ -1609,7 +1666,11 @@ fn lookup<T, E: std::fmt::Display>(
         Ok(Some(v)) => Ok(v),
         Ok(None) => Err(status_page(
             StatusCode::NOT_FOUND,
-            &format!("{what} not found"),
+            &not_found_title(match what {
+                "Project" => i18n::t("label_project"),
+                "Work package" => i18n::t("label_work_package"),
+                other => other,
+            }),
             &format!("{what} #{id} not found."),
         )),
         Err(e) => Err(internal_error(e)),
@@ -1618,15 +1679,21 @@ fn lookup<T, E: std::fmt::Display>(
 
 /// OpenProject's flash for a page that does not exist (`notice_file_not_found`,
 /// `config/locales/en.yml:5646`), shown when a work package id names nothing.
-const NOTICE_FILE_NOT_FOUND: &str =
-    "The page you were trying to access doesn't exist or has been removed.";
+fn notice_file_not_found() -> &'static str {
+    i18n::t("notice_file_not_found")
+}
+
+/// `Work package not found` (`label_work_package` + `label_not_found`).
+fn not_found_title(what: &str) -> String {
+    format!("{what} {}", i18n::t("label_not_found"))
+}
 
 /// The 404 page for a work package id that names nothing.
 fn work_package_not_found() -> Response {
     status_page(
         StatusCode::NOT_FOUND,
-        "Work package not found",
-        NOTICE_FILE_NOT_FOUND,
+        &not_found_title(i18n::t("label_work_package")),
+        notice_file_not_found(),
     )
 }
 
@@ -1691,8 +1758,8 @@ async fn edit_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> R
     let fragment = render_wp_edit(&wp, &statuses, &types, &priorities, &users, &token);
     let mut resp = Html(page_shell_at(
         "/",
-        &format!("Edit work package #{id}"),
-        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+        &wp_edit_title(id),
+        &format!("{}<main>{fragment}</main>", breadcrumb()),
     ))
     .into_response();
     resp.headers_mut()
@@ -1767,7 +1834,7 @@ fn render_wp_edit(
         .collect();
 
     let action = format!("/work_packages/{}/edit", wp.id);
-    let legend = format!("Edit work package #{}", wp.id);
+    let legend = wp_edit_title(wp.id);
     let cancel_href = format!("/work_packages/{}", wp.id);
     let priority_value = wp.priority_id.map(|id| id.to_string()).unwrap_or_default();
     let assignee_value = wp
@@ -1904,8 +1971,8 @@ fn render_wp_edit(
         csrf_token,
         record_id: Some(wp.id as u64),
         legend: &legend,
-        submit_label: "Save",
-        cancel_label: "Cancel",
+        submit_label: i18n::t("button_save"),
+        cancel_label: i18n::t("button_cancel"),
         cancel_href: &cancel_href,
         fields,
     };
@@ -2220,8 +2287,8 @@ async fn new_form_core<S: WpStore>(
     });
     let mut resp = Html(page_shell_at(
         "/",
-        "New work package",
-        &format!("{BREADCRUMB}<main>{parent_line}{fragment}</main>"),
+        i18n::t("label_work_package_new"),
+        &format!("{}<main>{parent_line}{fragment}</main>", breadcrumb()),
     ))
     .into_response();
     resp.headers_mut()
@@ -2394,7 +2461,7 @@ async fn copy_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> R
     let mut resp = Html(page_shell_at(
         "/",
         &format!("Duplicate work package #{id}"),
-        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+        &format!("{}<main>{fragment}</main>", breadcrumb()),
     ))
     .into_response();
     resp.headers_mut()
@@ -2758,7 +2825,7 @@ fn render_wp_new(
     };
     let legend = match copy_of {
         Some(original) => format!("Duplicate work package #{}", original.id),
-        None => "New work package".to_string(),
+        None => i18n::t("label_work_package_new").to_string(),
     };
     let src = FormSource {
         method: "post",
@@ -2766,8 +2833,8 @@ fn render_wp_new(
         csrf_token,
         record_id: None,
         legend: &legend,
-        submit_label: "Create",
-        cancel_label: "Cancel",
+        submit_label: i18n::t("button_create"),
+        cancel_label: i18n::t("button_cancel"),
         cancel_href: &cancel_href,
         fields,
     };
@@ -3229,8 +3296,8 @@ async fn delete_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) ->
     );
     let mut resp = Html(page_shell_at(
         "/",
-        &format!("Delete work package #{id}"),
-        &format!("{BREADCRUMB}{body}"),
+        &format!("{} #{id}", i18n::t("work_packages.delete_dialog.title")),
+        &format!("{}{body}", breadcrumb()),
     ))
     .into_response();
     resp.headers_mut()
@@ -3418,7 +3485,8 @@ pub async fn work_package_list(
     let sort = sort_order(&query, "subject");
     let view = pane_view(&query);
     let one = format!(
-        "{BREADCRUMB}{}{}",
+        "{}{}{}",
+        breadcrumb(),
         render_wp_navigator(&page.items, &names, &scope, open, sort, &view),
         truncation_note(page.items.len(), page.total)
     );
@@ -3445,7 +3513,7 @@ pub async fn work_package_list(
     private_no_store(
         Html(page_shell_duo_at(
             "/work_packages",
-            "Work packages",
+            i18n::t("label_work_package_plural"),
             &one,
             &two,
             &rail,
@@ -3520,7 +3588,11 @@ pub async fn project_work_package_list(
     private_no_store(
         Html(page_shell_duo_at(
             "/projects",
-            &format!("Work packages — {}", esc(&project.name)),
+            &format!(
+                "{} — {}",
+                i18n::t("label_work_package_plural"),
+                esc(&project.name)
+            ),
             &one,
             &two,
             &rail,
@@ -3647,9 +3719,9 @@ impl WpPane {
 
     fn label(self) -> &'static str {
         match self {
-            WpPane::Status => "Status",
-            WpPane::Board => "Board",
-            WpPane::Calendar => "Calendar",
+            WpPane::Status => i18n::t("label_status"),
+            WpPane::Board => i18n::t("boards.label_board"),
+            WpPane::Calendar => i18n::t("label_calendar"),
         }
     }
 }
@@ -3722,8 +3794,9 @@ fn wp_nav_sort_control(
         format!("<a href=\"{href}\"{current}>{label}</a>")
     };
     format!(
-        "<nav class=\"wp-nav-sort\" data-wp-nav=\"sort\">Sort: {} · {} · {}</nav>",
-        link("Newest", None),
+        "<nav class=\"wp-nav-sort\" data-wp-nav=\"sort\">{}: {} · {} · {}</nav>",
+        i18n::t("label_sort"),
+        link(i18n::t("forums.show.sort.newest"), None),
         link("Subject A–Z", Some(true)),
         link("Subject Z–A", Some(false))
     )
@@ -4031,7 +4104,10 @@ fn render_wp_board(
     sort: Option<bool>,
     view: &WpPaneView,
 ) -> String {
-    let mut html = String::from("<h2>Board</h2><div class=\"wp-board\">");
+    let mut html = format!(
+        "<h2>{}</h2><div class=\"wp-board\">",
+        esc(i18n::t("boards.label_board"))
+    );
     for (id, name) in wp_status_groups(rows, names) {
         let cards: Vec<&&op_db::work_packages::WorkPackageRow> =
             rows.iter().filter(|w| w.status_id == id).collect();
@@ -4081,8 +4157,10 @@ fn render_wp_calendar(
 ) -> String {
     use chrono::{Datelike, Months, NaiveDate};
     let Some(earliest) = rows.iter().filter_map(|w| w.due_date).min() else {
-        return "<h2>Calendar</h2><p class=\"note\">No work package in this list has a due date.</p>"
-            .to_string();
+        return format!(
+            "<h2>{}</h2><p class=\"note\">No work package in this list has a due date.</p>",
+            esc(i18n::t("label_calendar"))
+        );
     };
     let first = view.month.unwrap_or_else(|| {
         NaiveDate::from_ymd_opt(earliest.year(), earliest.month(), 1).unwrap_or(earliest)
@@ -4096,17 +4174,36 @@ fn render_wp_calendar(
         .checked_sub_months(Months::new(1))
         .filter(|d| d.year() >= 1)
     {
-        nav.push_str(&format!("<a href=\"{}\">← Previous</a> ", month_href(prev)));
+        nav.push_str(&format!(
+            "<a href=\"{}\">← {}</a> ",
+            month_href(prev),
+            esc(i18n::t("label_previous"))
+        ));
     }
-    nav.push_str(&format!("<strong>{}</strong>", first.format("%B %Y")));
+    nav.push_str(&format!(
+        "<strong>{} {}</strong>",
+        i18n::month_name(first.month()),
+        first.format("%Y")
+    ));
     if let Some(next) = next_first.filter(|d| d.year() <= 9999) {
-        nav.push_str(&format!(" <a href=\"{}\">Next →</a>", month_href(next)));
+        nav.push_str(&format!(
+            " <a href=\"{}\">{} →</a>",
+            month_href(next),
+            esc(i18n::t("label_next"))
+        ));
     }
     nav.push_str("</p>");
 
-    let mut html = format!("<h2>Calendar</h2>{nav}<table class=\"wp-calendar\"><thead><tr>");
-    for d in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
-        html.push_str(&format!("<th scope=\"col\">{d}</th>"));
+    let mut html = format!(
+        "<h2>{}</h2>{nav}<table class=\"wp-calendar\"><thead><tr>",
+        esc(i18n::t("label_calendar"))
+    );
+    // Monday first; Rails' `date.abbr_day_names` starts on Sunday (index 0).
+    for d in 1..=7 {
+        html.push_str(&format!(
+            "<th scope=\"col\">{}</th>",
+            esc(i18n::abbr_day_name(d % 7))
+        ));
     }
     html.push_str("</tr></thead><tbody>");
     let lead = first.weekday().num_days_from_monday();
@@ -4257,7 +4354,11 @@ fn render_wp_list(
             ColumnKind::RecordRef,
         ));
     }
-    columns.push(RenderColumn::new("updated", "Updated", ColumnKind::Plain));
+    columns.push(RenderColumn::new(
+        "updated",
+        i18n::tl("attributes.updated_at", "Updated"),
+        ColumnKind::Plain,
+    ));
 
     fn cell<'a>(columns: &'a [RenderColumn], i: usize, data: CellData<'a>) -> CellSource<'a> {
         CellSource {
@@ -4331,7 +4432,7 @@ fn render_wp_list(
     let class_id = canonical_concept_id(&concept).unwrap_or(0);
 
     render_list(
-        "Work packages",
+        i18n::t("label_work_package_plural"),
         class_id,
         &concept,
         &columns,
@@ -4366,8 +4467,8 @@ pub async fn project_index(
 
     Html(page_shell_at(
         "/projects",
-        "Projects",
-        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+        i18n::t("label_project_plural"),
+        &format!("{}<main>{fragment}</main>", breadcrumb()),
     ))
 }
 
@@ -4456,7 +4557,7 @@ fn render_project_index(projects: &[ProjectRow]) -> String {
     let class_id = canonical_concept_id(&concept).unwrap_or(0);
 
     render_list(
-        "Projects",
+        i18n::t("label_project_plural"),
         class_id,
         &concept,
         &inline_columns,
@@ -4516,7 +4617,7 @@ pub async fn project_detail(
     let toolbar = project_detail_toolbar(&pool, &ctx, &row).await;
     Html(page_shell_at(
         "/projects",
-        &format!("Project — {}", esc(&row.name)),
+        &format!("{} — {}", i18n::t("label_project"), esc(&row.name)),
         &format!("{toolbar}<main>{fragment}</main>"),
     ))
 }
@@ -4721,8 +4822,8 @@ pub async fn project_edit_form(
     let fragment = render_project_edit(&row, &token);
     let mut resp = Html(page_shell_at(
         "/projects",
-        &format!("Edit project #{id}"),
-        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+        &project_edit_title(id),
+        &format!("{}<main>{fragment}</main>", breadcrumb()),
     ))
     .into_response();
     resp.headers_mut()
@@ -4771,7 +4872,7 @@ fn render_project_edit(row: &ProjectRow, csrf_token: &str) -> String {
     let columns: Vec<RenderColumn> = columns_for(&basis, &form.mask, form.order, &class);
 
     let action = format!("/projects/{}/edit", row.id);
-    let legend = format!("Edit project #{}", row.id);
+    let legend = project_edit_title(row.id);
     let cancel_href = format!("/projects/{}", row.id);
     let description = row.description.clone().unwrap_or_default();
 
@@ -4822,8 +4923,8 @@ fn render_project_edit(row: &ProjectRow, csrf_token: &str) -> String {
         csrf_token,
         record_id: Some(row.id as u64),
         legend: &legend,
-        submit_label: "Save",
-        cancel_label: "Cancel",
+        submit_label: i18n::t("button_save"),
+        cancel_label: i18n::t("button_cancel"),
         cancel_href: &cancel_href,
         fields,
     };
@@ -5050,7 +5151,7 @@ fn page_shell_core(
     };
     format!(
         r#"<!doctype html>
-<html lang="en">
+<html lang="{html_lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -5194,6 +5295,7 @@ fn page_shell_core(
 <div class="a2-shell">{header}<div class="a2-body {mode}">{left_menu}<div class="{center}">{body_html}</div>{right_menu}</div>{footer}</div>
 </body>
 </html>"#,
+        html_lang = crate::i18n::html_lang(),
         zones_css = ZONES_CSS,
         body_grid = body_grid_css(regions),
         phone_css = PHONE_CSS,
@@ -5214,7 +5316,7 @@ fn page_shell_core(
 fn topnav_menu_links() -> String {
     nav::menu()
         .iter()
-        .map(|(label, href)| format!("<a href=\"{href}\">{}</a>", esc(label)))
+        .map(|(label, href)| format!("<a href=\"{href}\">{}</a>", esc(nav::menu_label(label))))
         .collect::<String>()
 }
 
@@ -6443,7 +6545,7 @@ mod tests {
         );
         let hidden = detail_toolbar(None);
         assert!(!hidden.contains("edit-link"), "{hidden}");
-        assert_eq!(hidden, BREADCRUMB);
+        assert_eq!(hidden, breadcrumb());
         // The href is escaped.
         assert!(detail_toolbar(Some("/x\"y")).contains("/x&quot;y"));
     }
@@ -7156,6 +7258,184 @@ mod tests {
         }
         // belongs_to edges are links on the context line, not here.
         assert!(!html.contains("data-role=\"status\""), "{html}");
+    }
+
+    // ── UI language ──────────────────────────────────────────────────
+
+    /// A page rendered with the language a server uses when `OP_LOCALE` is unset.
+    /// Every German word below was checked against `config/locales/crowdin/de.yml`.
+    #[test]
+    fn the_default_language_renders_the_page_shell_in_german() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        let html = page_shell_at("/work_packages", "T", "<main><p>x</p></main>");
+        assert!(html.contains("<html lang=\"de\">"), "{html}");
+        for word in [
+            "Arbeitspakete",
+            "Projekte",
+            "Benutzer",
+            "Beziehungen",
+            "Zeitbuchungen",
+        ] {
+            assert!(html.contains(&format!(">{word}</a>")), "{word}: {html}");
+        }
+        assert!(
+            html.contains(">Typen</a>") && html.contains(">Prioritäten</a>"),
+            "{html}"
+        );
+        assert!(!html.contains(">Work packages</a>"), "{html}");
+        // No OpenProject page named "Journals": it keeps its English label.
+        assert!(html.contains(">Journals</a>"), "{html}");
+    }
+
+    #[test]
+    fn english_keeps_the_old_shell() {
+        let _g = i18n::use_locale(i18n::Locale::En);
+        let html = page_shell_at("/", "T", "<main><p>x</p></main>");
+        assert!(html.contains("<html lang=\"en\">"), "{html}");
+        assert!(
+            html.contains(">Work packages</a>") && html.contains(">Time entries</a>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn the_toolbar_labels_are_german_by_default() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        let bar = toolbar_with(
+            &[
+                Some((i18n::t("button_duplicate"), "/c", "duplicate-link")),
+                Some((i18n::t("button_delete"), "/d", "delete-link")),
+            ],
+            "",
+        );
+        assert!(
+            bar.contains(">Duplizieren</a>") && bar.contains(">Löschen</a>"),
+            "{bar}"
+        );
+        assert!(bar.contains("← Board"), "{bar}");
+        assert!(detail_toolbar(Some("/e")).contains("✎ Bearbeiten"));
+        assert_eq!(
+            [i18n::t("button_watch"), i18n::t("button_unwatch")],
+            ["Beobachten", "Nicht beobachten"]
+        );
+    }
+
+    #[test]
+    fn the_overview_panes_are_german_by_default() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        let html = pane_preview(&dual_rows(), &[("pane", "board")], Some(true));
+        assert!(
+            html.contains(">Status</a>") && html.contains(">Kalender</a>"),
+            "{html}"
+        );
+        assert!(html.contains("<h2>Board</h2>"), "{html}");
+        let sort = nav_for(&[], None, None);
+        assert!(sort.contains("Sortierung: "), "{sort}");
+        assert!(
+            sort.contains(">Neueste</a>") && !sort.contains("Newest"),
+            "{sort}"
+        );
+        let rows = vec![due(work_package(101, "Ship it", 10, 1, 0), 2026, 12, 24)];
+        let cal = pane_preview(&rows, &[("pane", "calendar")], Some(true));
+        assert!(cal.contains("<strong>Dezember 2026</strong>"), "{cal}");
+        let days: Vec<usize> = ["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"]
+            .iter()
+            .map(|d| cal.find(&format!(">{d}</th>")).expect(d))
+            .collect();
+        assert!(days.windows(2).all(|w| w[0] < w[1]), "Monday first: {cal}");
+        assert!(cal.contains("<h2>Kalender</h2>"), "{cal}");
+        assert!(
+            cal.contains("← Zurück") && cal.contains("Weiter →"),
+            "{cal}"
+        );
+    }
+
+    #[test]
+    fn the_forms_are_german_by_default() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        let wp = work_package(101, "Fix the login bug", 10, 2, 40);
+        let html = render_wp_edit(
+            &wp,
+            &[status(2, "In Progress", 2)],
+            &[wp_type(1, "Bug")],
+            &[],
+            &[],
+            "tok",
+        );
+        assert!(
+            html.contains("Speichern") && html.contains("Abbrechen"),
+            "{html}"
+        );
+        assert!(html.contains("Arbeitspaket #101 editieren"), "{html}");
+        // Captions: OpenProject's attribute names.
+        assert!(
+            html.contains("Thema") && html.contains("Beschreibung"),
+            "{html}"
+        );
+        assert!(
+            !html.contains(">Save<") && !html.contains(">Cancel<"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn the_not_found_page_speaks_openproject_german() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        assert_eq!(
+            notice_file_not_found(),
+            "Die von Ihnen aufgerufene Seite existiert nicht oder ist verschoben worden."
+        );
+        assert_eq!(
+            not_found_title(i18n::t("label_work_package")),
+            "Arbeitspaket nicht gefunden"
+        );
+    }
+
+    /// With `en` the converted words are the old literals, key by key.
+    #[test]
+    fn english_renders_the_old_literals_for_the_converted_captions() {
+        let _g = i18n::use_locale(i18n::Locale::En);
+        let old = [
+            ("subject", "Subject"),
+            ("project", "Project"),
+            ("status", "Status"),
+            ("status_id", "Status"),
+            ("type", "Type"),
+            ("priority", "Priority"),
+            ("author", "Author"),
+            ("assignee", "Assignee"),
+            ("assigned_to_id", "Assignee"),
+            ("start_date", "Start date"),
+            ("due_date", "Due date"),
+            ("estimated_hours", "Estimated hours"),
+            ("done_ratio", "% Done"),
+            ("description", "Description"),
+            ("lock_version", "Lock version"),
+            ("name", "Name"),
+            ("identifier", "Identifier"),
+            ("public", "Public"),
+            ("active", "Active"),
+            ("created_at", "Created"),
+            ("work_items", "Work items"),
+            ("other", "Field"),
+        ];
+        for (name, caption) in old {
+            assert_eq!(caption_for(name), caption, "{name}");
+        }
+    }
+
+    #[test]
+    fn german_captions_use_openproject_attribute_names() {
+        let _g = i18n::use_locale(i18n::Locale::from_env_value(None));
+        assert_eq!(caption_for("subject"), "Thema");
+        assert_eq!(caption_for("assigned_to_id"), "Zugewiesen an");
+        assert_eq!(
+            caption_for("due_date"),
+            "Endtermin",
+            "tl: German from attributes.due_date"
+        );
+        assert_eq!(caption_for("start_date"), "Anfangstermin");
+        assert_eq!(caption_for("identifier"), "Kennung");
     }
 }
 
@@ -8973,7 +9253,7 @@ mod write_path_tests {
         let resp = lookup_wp(none).unwrap_err();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let html = body(resp).await;
-        assert!(html.contains(&esc(NOTICE_FILE_NOT_FOUND)), "{html}");
+        assert!(html.contains(&esc(notice_file_not_found())), "{html}");
         let err: Result<Option<i32>, StoreError> = Err(StoreError("x".into()));
         assert_eq!(
             lookup_wp(err).unwrap_err().status(),
@@ -9297,7 +9577,7 @@ mod write_path_tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let html = body(resp).await;
         assert!(html.contains("Work package not found"), "{html}");
-        assert!(html.contains(NOTICE_FILE_NOT_FOUND), "{html}");
+        assert!(html.contains(notice_file_not_found()), "{html}");
 
         let mut broken = Fake::new();
         broken.wp = Err(StoreError("boom".into()));
@@ -9319,7 +9599,7 @@ mod write_path_tests {
         ] {
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
             let html = body(resp).await;
-            assert!(html.contains(NOTICE_FILE_NOT_FOUND), "{html}");
+            assert!(html.contains(notice_file_not_found()), "{html}");
         }
     }
 

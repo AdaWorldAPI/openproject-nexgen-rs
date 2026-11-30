@@ -18,7 +18,7 @@ use ogar_vocab::canonical_concept_id;
 use op_desk::desk::Rows;
 use serde_json::{json, Value as J};
 
-use super::{esc, page_shell, page_shell_at, skin, BREADCRUMB};
+use super::{breadcrumb, esc, page_shell, page_shell_at, skin};
 use crate::desk_pages::cell_text;
 use crate::health::AppState;
 
@@ -42,6 +42,29 @@ pub struct DeskView {
     pub links: &'static [DeskLink],
     /// Columns whose integer values have names (`users.status`).
     pub labels: &'static [(&'static str, &'static [(i64, &'static str)])],
+}
+
+impl DeskView {
+    /// The list title in the current UI language (`nav::menu_label` keys the
+    /// plural entity names; "Journals" has no OpenProject page and stays English).
+    pub fn title(&self) -> &'static str {
+        crate::nav::menu_label(self.title)
+    }
+
+    /// The entity's singular name in the current UI language. A name with no
+    /// OpenProject key keeps its English text.
+    pub fn singular(&self) -> &'static str {
+        use crate::i18n::{t, tn};
+        match self.singular {
+            "Status" => t("attributes.status"),
+            "Type" => t("attributes.type"),
+            "Priority" => t("attributes.priority"),
+            "User" => tn("activerecord.models.user", 1),
+            "Relation" => tn("activerecord.models.relation", 1),
+            "Time entry" => tn("activerecord.models.time_entry", 1),
+            other => other,
+        }
+    }
 }
 
 /// A foreign-key column shown as a link: `<route>/<value>`, to `concept`'s
@@ -298,8 +321,53 @@ pub fn masks(view: &DeskView) -> [lance_graph_contract::class_view::WideFieldMas
     [skin(&b, view.list).mask, skin(&b, view.detail).mask]
 }
 
-/// `default_done_ratio` → `Default done ratio`.
+/// `default_done_ratio` → `Default done ratio`; in German (or where OpenProject
+/// names the field) the words of OpenProject's own locale. Where the humanized
+/// English differs from `en.yml` ("Created at" / "Created on"), English keeps the
+/// humanized text and German takes OpenProject's.
 fn caption(name: &str) -> String {
+    use crate::i18n::{t, tl};
+    let known = match name {
+        "name" => Some(t("attributes.name")),
+        "description" => Some(t("attributes.description")),
+        "status" => Some(t("attributes.status")),
+        "version" => Some(t("attributes.version")),
+        "notes" => Some(t("activerecord.attributes.journal.notes")),
+        "language" => Some(t("activerecord.attributes.user.language")),
+        "lag" => Some(t("activerecord.attributes.relation.lag")),
+        "hours" => Some(t("activerecord.attributes.time_entry.hours")),
+        "ongoing" => Some(t("activerecord.attributes.time_entry.ongoing")),
+        "is_milestone" => Some(t("activerecord.attributes.type.is_milestone")),
+        "relation_type" => Some(t("activerecord.attributes.relation.relation_type")),
+        "created_at" => Some(tl("attributes.created_at", "Created at")),
+        "updated_at" => Some(tl("attributes.updated_at", "Updated at")),
+        "last_login_on" => Some(tl(
+            "activerecord.attributes.user.last_login_on",
+            "Last login on",
+        )),
+        "admin" => Some(tl("activerecord.attributes.user.admin", "Admin")),
+        "comments" => Some(tl("attributes.comments", "Comments")),
+        "spent_on" => Some(tl(
+            "activerecord.attributes.time_entry.spent_on",
+            "Spent on",
+        )),
+        "default_done_ratio" => Some(tl(
+            "activerecord.attributes.status.default_done_ratio",
+            "Default done ratio",
+        )),
+        "is_readonly" => Some(tl(
+            "activerecord.attributes.status.is_readonly",
+            "Is readonly",
+        )),
+        "identity_url" => Some(tl(
+            "activerecord.attributes.user.identity_url",
+            "Identity url",
+        )),
+        _ => None,
+    };
+    if let Some(text) = known {
+        return text.to_string();
+    }
     let mut s = name.replace('_', " ");
     if let Some(first) = s.get(0..1) {
         let upper = first.to_uppercase();
@@ -496,7 +564,7 @@ pub fn render_view_list(view: &DeskView, rows: &Rows) -> String {
         .collect();
     let class_id = canonical_concept_id(view.canonical).unwrap_or(0);
     render_list(
-        view.title,
+        view.title(),
         class_id,
         view.canonical,
         &columns,
@@ -536,7 +604,7 @@ pub fn render_view_detail(view: &DeskView, rows: &Rows) -> Option<String> {
             view.canonical,
             id,
             &headline,
-            view.singular,
+            view.singular(),
             &columns,
             &cells,
         )
@@ -550,7 +618,8 @@ fn error_page(status: StatusCode, title: &str, message: &str) -> Response {
         Html(page_shell(
             title,
             &format!(
-                "{BREADCRUMB}<main><p class=\"empty\">{}</p></main>",
+                "{}<main><p class=\"empty\">{}</p></main>",
+                breadcrumb(),
                 esc(message)
             ),
         )),
@@ -563,16 +632,20 @@ pub async fn list(view: &'static DeskView, state: Arc<AppState>) -> Response {
     match read(&state, view, None) {
         Ok(rows) => Html(page_shell_at(
             view.route,
-            view.title,
-            &format!("{BREADCRUMB}<main>{}</main>", render_view_list(view, &rows)),
+            view.title(),
+            &format!(
+                "{}<main>{}</main>",
+                breadcrumb(),
+                render_view_list(view, &rows)
+            ),
         ))
         .into_response(),
         Err(e) => {
             tracing::error!(table = view.table, error = %e, "desk read refused");
             error_page(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                view.title,
-                &format!("{} could not be read.", view.title),
+                view.title(),
+                &format!("{} could not be read.", view.title()),
             )
         }
     }
@@ -583,8 +656,8 @@ pub async fn detail(view: &'static DeskView, id: i64, state: Arc<AppState>) -> R
     let not_found = || {
         error_page(
             StatusCode::NOT_FOUND,
-            &format!("{} not found", view.singular),
-            &format!("{} #{id} not found.", view.singular),
+            &format!("{} {}", view.singular(), crate::i18n::t("label_not_found")),
+            &format!("{} #{id} not found.", view.singular()),
         )
     };
     // Quack's integer lane holds ids as u32: an id outside it (negative, or
@@ -596,8 +669,8 @@ pub async fn detail(view: &'static DeskView, id: i64, state: Arc<AppState>) -> R
         Ok(rows) => match render_view_detail(view, &rows) {
             Some(fragment) => Html(page_shell_at(
                 view.route,
-                view.singular,
-                &format!("{BREADCRUMB}<main>{fragment}</main>"),
+                view.singular(),
+                &format!("{}<main>{fragment}</main>", breadcrumb()),
             ))
             .into_response(),
             None => not_found(),
@@ -606,8 +679,8 @@ pub async fn detail(view: &'static DeskView, id: i64, state: Arc<AppState>) -> R
             tracing::error!(table = view.table, error = %e, "desk read refused");
             error_page(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                view.singular,
-                &format!("{} #{id} could not be read.", view.singular),
+                view.singular(),
+                &format!("{} #{id} could not be read.", view.singular()),
             )
         }
     }
@@ -662,5 +735,100 @@ mod tests {
         // An unconditional link is unaffected by the type column.
         let s = shown(&JOURNALS, &rows, &rows.rows[0], "user_id");
         assert_eq!(s.link.map(|(h, _)| h), Some("/users/2".to_string()));
+    }
+
+    /// With `en` the titles and captions are the old English words.
+    #[test]
+    fn english_titles_and_captions_are_the_old_words() {
+        let _g = crate::i18n::use_locale(crate::i18n::Locale::En);
+        let titles: Vec<&str> = [
+            &STATUSES,
+            &TYPES,
+            &PRIORITIES,
+            &USERS,
+            &JOURNALS,
+            &RELATIONS,
+            &TIME_ENTRIES,
+        ]
+        .iter()
+        .map(|v| v.title())
+        .collect();
+        assert_eq!(
+            titles,
+            [
+                "Statuses",
+                "Types",
+                "Priorities",
+                "Users",
+                "Journals",
+                "Relations",
+                "Time entries"
+            ]
+        );
+        let singulars: Vec<&str> = [
+            &STATUSES,
+            &TYPES,
+            &PRIORITIES,
+            &USERS,
+            &JOURNALS,
+            &RELATIONS,
+            &TIME_ENTRIES,
+        ]
+        .iter()
+        .map(|v| v.singular())
+        .collect();
+        assert_eq!(
+            singulars,
+            [
+                "Status",
+                "Type",
+                "Priority",
+                "User",
+                "Journal",
+                "Relation",
+                "Time entry"
+            ]
+        );
+        for (col, old) in [
+            ("default_done_ratio", "Default done ratio"),
+            ("is_readonly", "Is readonly"),
+            ("created_at", "Created at"),
+            ("updated_at", "Updated at"),
+            ("name", "Name"),
+            ("last_login_on", "Last login on"),
+            ("relation_type", "Relation type"),
+            ("is_milestone", "Is milestone"),
+            ("spent_on", "Spent on"),
+            ("comments", "Comments"),
+            ("hours", "Hours"),
+            ("lag", "Lag"),
+            ("journable_type", "Journable type"),
+        ] {
+            assert_eq!(caption(col), old, "{col}");
+        }
+    }
+
+    /// Every German word was checked against `config/locales/crowdin/de.yml`.
+    #[test]
+    fn german_titles_and_captions_come_from_openproject() {
+        let _g = crate::i18n::use_locale(crate::i18n::Locale::from_env_value(None));
+        assert_eq!(USERS.title(), "Benutzer");
+        assert_eq!(USERS.singular(), "Benutzer");
+        assert_eq!(TIME_ENTRIES.title(), "Zeitbuchungen");
+        assert_eq!(TIME_ENTRIES.singular(), "Zeitbuchung");
+        assert_eq!(RELATIONS.title(), "Beziehungen");
+        assert_eq!(PRIORITIES.title(), "Prioritäten");
+        assert_eq!(
+            JOURNALS.title(),
+            "Journals",
+            "no OpenProject page: stays English"
+        );
+        assert_eq!(caption("created_at"), "Erstellt");
+        assert_eq!(caption("last_login_on"), "Letzte Anmeldung");
+        assert_eq!(
+            caption("journable_type"),
+            "Journable type",
+            "no key: humanized English"
+        );
     }
 }

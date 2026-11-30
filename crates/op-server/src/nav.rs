@@ -382,6 +382,25 @@ pub fn side_menu() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
+/// The menu label for `label` in the current UI language. The English label is
+/// the stable id of a menu entry (the tables above and their tests are keyed by
+/// it); the words shown come from OpenProject's locale keys. An entry OpenProject
+/// has no page for ("Journals") keeps its English label.
+pub fn menu_label(label: &'static str) -> &'static str {
+    match label {
+        "Board" => crate::i18n::t("boards.label_board"),
+        "Projects" => crate::i18n::t("label_project_plural"),
+        "Work packages" => crate::i18n::t("label_work_package_plural"),
+        "Statuses" => crate::i18n::t("label_status_plural"),
+        "Types" => crate::i18n::t("label_type_plural"),
+        "Priorities" => crate::i18n::t("activerecord.models.issue_priority"),
+        "Users" => crate::i18n::t("label_user_plural"),
+        "Relations" => crate::i18n::t("activerecord.models.relation"),
+        "Time entries" => crate::i18n::t("activerecord.models.time_entry"),
+        other => other,
+    }
+}
+
 /// Every association (across `project_work_item()` and `project()`)
 /// whose target has no route yet — the debt list.
 pub fn dead_lane_census() -> Vec<(&'static str, String, String)> {
@@ -404,6 +423,38 @@ pub fn dead_lane_census() -> Vec<(&'static str, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every menu entry has a German label from OpenProject's locale, except the
+    /// one OpenProject has no page for; English keeps the old labels.
+    #[test]
+    fn menu_labels_follow_the_ui_language() {
+        let english: Vec<&str> = {
+            let _g = crate::i18n::use_locale(crate::i18n::Locale::En);
+            side_menu().iter().map(|(l, _)| menu_label(l)).collect()
+        };
+        assert_eq!(
+            english,
+            side_menu().iter().map(|(l, _)| *l).collect::<Vec<_>>(),
+            "English shows the old labels"
+        );
+        let _g = crate::i18n::use_locale(crate::i18n::Locale::from_env_value(None));
+        let german: Vec<&str> = side_menu().iter().map(|(l, _)| menu_label(l)).collect();
+        assert_eq!(
+            german,
+            [
+                "Board",
+                "Projekte",
+                "Arbeitspakete",
+                "Status",
+                "Typen",
+                "Prioritäten",
+                "Benutzer",
+                "Journals",
+                "Beziehungen",
+                "Zeitbuchungen"
+            ]
+        );
+    }
 
     /// The static "no dead lanes" prober: every association target on
     /// `project_work_item()` and `project()` must be either routed or
