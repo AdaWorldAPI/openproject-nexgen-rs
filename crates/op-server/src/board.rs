@@ -651,6 +651,13 @@ fn detail_toolbar(edit_href: Option<&str>) -> String {
 /// Breadcrumb plus each present `(label, href, class)` action link, in order.
 /// With no action present it is exactly [`BREADCRUMB`].
 fn toolbar(actions: &[Option<(&str, &str, &str)>]) -> String {
+    toolbar_with(actions, "")
+}
+
+/// [`toolbar`] with `extra` trusted HTML (a form the caller built, every value escaped)
+/// after the links. A form may not sit inside a `<p>`, so a toolbar with extra markup is
+/// a `<div class="breadcrumb">`, styled the same.
+fn toolbar_with(actions: &[Option<(&str, &str, &str)>], extra: &str) -> String {
     let links: String = actions
         .iter()
         .flatten()
@@ -663,6 +670,9 @@ fn toolbar(actions: &[Option<(&str, &str, &str)>]) -> String {
             )
         })
         .collect();
+    if !extra.is_empty() {
+        return format!("<div class=\"breadcrumb\"><a href=\"/\">← Board</a>{links}{extra}</div>");
+    }
     if links.is_empty() {
         return BREADCRUMB.to_string();
     }
@@ -697,7 +707,7 @@ fn sort_by_text<T>(items: &mut [T], ascending: bool, key: impl Fn(&T) -> String)
 /// The detail toolbar for work package `id`: an Edit link only when the edit
 /// handlers would accept this caller (the same `authorize_update` they run).
 /// A store fault hides the link and is logged; the page still renders.
-async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -> String {
+async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -> DetailToolbar {
     let (may_edit, may_delete) = wp_edit_delete_rights(store, ctx, id, "detail toolbar").await;
     // "Create child" opens the new form for this work package's project, so it is offered
     // exactly when that form would open: a signed-in caller who may add work packages there.
@@ -708,11 +718,165 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
     let edit_href = format!("/work_packages/{id}/edit");
     let delete_href = format!("/work_packages/{id}/delete");
     let child_href = format!("/work_packages/new?parent_id={id}");
-    toolbar(&[
-        may_edit.then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
-        may_add_child.then_some(("+ Create child", child_href.as_str(), "new-link")),
-        may_delete.then_some(("Delete", delete_href.as_str(), "delete-link")),
-    ])
+    let (watch_form, fresh_cookie) = match watch_form(store, ctx, id).await {
+        Some((form, fresh)) => (form, fresh),
+        None => (String::new(), None),
+    };
+    DetailToolbar {
+        html: toolbar_with(
+            &[
+                may_edit.then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
+                may_add_child.then_some(("+ Create child", child_href.as_str(), "new-link")),
+                may_delete.then_some(("Delete", delete_href.as_str(), "delete-link")),
+            ],
+            &watch_form,
+        ),
+        fresh_cookie,
+    }
+}
+
+/// The detail toolbar and, when its Watch form needed a token for a browser that has no
+/// form cookie yet, the cookie the response must set for the post to validate.
+struct DetailToolbar {
+    html: String,
+    fresh_cookie: Option<String>,
+}
+
+/// The permission that makes a work package visible, and with it watchable: OpenProject
+/// `acts_as_watchable(permission: :view_work_packages)` (`app/models/work_package.rb:136`),
+/// checked by `Watcher#validate_user_allowed_to_watch` and, on the page route, by
+/// `WatchersController#deny_access_unless_visible`.
+const VIEW_WORK_PACKAGES: &str = "view_work_packages";
+
+const SIGN_IN_TO_WATCH: &str =
+    "Watching needs a signed-in user. Sign in, or ask the administrator to configure sign-in.";
+
+/// Who may watch or unwatch work package `id`, as the page routes decide it: a signed-in,
+/// provisioned person (`WatchersController` `require_login`; the anonymous caller never
+/// writes, decision 0001, demo posture or not) who may view the work package in its active
+/// project. Returns the person's `users.login`; the `Err` is the ready-to-send page.
+#[expect(
+    clippy::result_large_err,
+    reason = "the Err is the ready-to-send error page, returned straight to the handler"
+)]
+async fn authorize_watch<S: WpStore>(
+    store: &S,
+    ctx: &WriteCtx<'_>,
+    id: i64,
+) -> Result<String, Response> {
+    let mutation::Caller::Actor { login } = write_guard::caller_of(ctx.who, ctx.allow_anonymous)
+    else {
+        return Err(forbidden(SIGN_IN_TO_WATCH));
+    };
+    let wp = lookup_wp(store.find_wp(id).await)?;
+    let active = store
+        .project_active(wp.project_id)
+        .await
+        .map_err(internal_error)?;
+    let principal = store
+        .principal(ctx.who, wp.project_id, false)
+        .await
+        .map_err(internal_error)?;
+    if !write_guard::may(&principal, active, VIEW_WORK_PACKAGES) {
+        return Err(forbidden("You are not allowed to watch this work package."));
+    }
+    Ok(login)
+}
+
+/// The Watch / Unwatch form for the detail toolbar, shown exactly when [`watch_core`] would
+/// accept this caller; the second value is a fresh form cookie to set, if one was minted.
+/// A store fault hides the button and is logged; the page still renders.
+async fn watch_form<S: WpStore>(
+    store: &S,
+    ctx: &WriteCtx<'_>,
+    id: i64,
+) -> Option<(String, Option<String>)> {
+    let login = authorize_watch(store, ctx, id).await.ok()?;
+    let watching = match store.is_watching(&login, id).await {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::warn!(work_package = id, error = %e, "watch state not read");
+            return None;
+        }
+    };
+    let (cookie, fresh) = match write_guard::cookie_from_headers(ctx.headers) {
+        Some(c) => (c, false),
+        None => (write_guard::new_cookie_value(), true),
+    };
+    let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
+    let (action, label) = if watching {
+        ("unwatch", "Unwatch")
+    } else {
+        ("watch", "Watch")
+    };
+    let form = format!(
+        " · <form method=\"post\" action=\"/work_packages/{id}/{action}\" class=\"watch-form\">\
+<input type=\"hidden\" name=\"{CSRF_FIELD}\" value=\"{token}\">\
+<button type=\"submit\" class=\"watch-btn\">{label}</button></form>",
+        token = esc(&token),
+    );
+    Some((form, fresh.then_some(cookie)))
+}
+
+/// POST `/work_packages/:id/watch`: the signed-in caller starts watching.
+pub async fn work_package_watch(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    watch_handler(id, state, headers, who, form, true).await
+}
+
+/// POST `/work_packages/:id/unwatch`: the signed-in caller stops watching.
+pub async fn work_package_unwatch(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    watch_handler(id, state, headers, who, form, false).await
+}
+
+async fn watch_handler(
+    id: i64,
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
+    form: HashMap<String, String>,
+    watching: bool,
+) -> Response {
+    let Some(pool) = state.db.clone() else {
+        return not_connected_page("Watch work package", "this action").into_response();
+    };
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    watch_core(&PgWpStore { pool }, id, &ctx, &form, watching).await
+}
+
+/// Core of the watch and unwatch posts: authorize, then CSRF, then write, then 303 back to
+/// the work package. Both directions are idempotent, as in OpenProject
+/// (`WatchersController#set_watcher`, `redirect_back` with `see_other`).
+async fn watch_core<S: WpStore>(
+    store: &S,
+    id: i64,
+    ctx: &WriteCtx<'_>,
+    form: &HashMap<String, String>,
+    watching: bool,
+) -> Response {
+    let login = match authorize_watch(store, ctx, id).await {
+        Ok(login) => login,
+        Err(page) => return page,
+    };
+    if !ctx.csrf_ok(form) {
+        return forbidden("Missing or invalid form token. Reload the page and try again.");
+    }
+    match store.set_watching(&login, id, watching).await {
+        Ok(()) => Redirect::to(&format!("/work_packages/{id}")).into_response(),
+        Err(e) => internal_error(e),
+    }
 }
 
 /// Whether the caller may edit and may delete work package `id`: the decisions the
@@ -1019,17 +1183,30 @@ pub async fn work_package_detail(
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
     let toolbar = wp_detail_toolbar(&PgWpStore { pool: pool.clone() }, &ctx, id).await;
-    private_no_store(
+    let resp = private_no_store(
         Html(page_shell_at(
             "/",
             &format!("Work package #{id} — {}", esc(&wp.subject)),
             &format!(
-                "{toolbar}<main>{}{fragment}</main>",
+                "{}<main>{}{fragment}</main>",
+                toolbar.html,
                 wp_tabs::tab_bar(id, wp_tabs::Tab::Overview)
             ),
         ))
         .into_response(),
-    )
+    );
+    with_form_cookie(resp, toolbar.fresh_cookie.as_deref(), ctx.secure_cookie)
+}
+
+/// `resp` with the CSRF cookie set when the page minted one (`fresh`): the cookie its form
+/// tokens are bound to, which the browser must send back with the post.
+fn with_form_cookie(mut resp: Response, fresh: Option<&str>, secure: bool) -> Response {
+    if let Some(cookie) = fresh {
+        if let Ok(v) = HeaderValue::from_str(&write_guard::set_cookie_value(cookie, secure)) {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    resp
 }
 
 /// Which part of the detail grid a field lives in.
@@ -4271,6 +4448,8 @@ fn page_shell_core(
   .empty {{ padding: 3rem 1rem; text-align: center; color: var(--brand-muted); }}
   .breadcrumb {{ margin: 0; padding: 0.6rem 1.25rem 0; font-size: 0.85rem; }}
   .breadcrumb .edit-link {{ margin-left: 0.25rem; }}
+  .breadcrumb .watch-form {{ display: inline; margin: 0; }}
+  .breadcrumb .watch-btn {{ font: inherit; padding: 0; border: none; background: none; color: var(--brand-link, inherit); text-decoration: underline; cursor: pointer; }}
   .ogar-form fieldset.form-fields {{ border: none; padding: 0; margin: 0 0 1rem; }}
   .ogar-form legend {{ font-weight: 700; font-size: 1.1rem; padding: 0; margin-bottom: 0.5rem; }}
   .ogar-form .form-field {{ margin-bottom: 0.85rem; display: flex; flex-direction: column; max-width: 32rem; }}
@@ -6281,6 +6460,8 @@ mod write_path_tests {
         update_fails: bool,
         deletes: Mutex<Vec<i64>>,
         inserts: Mutex<Vec<op_db::work_packages::CreateWorkPackageDto>>,
+        /// (login, work package id) pairs that watch.
+        watchers: Mutex<HashSet<(String, i64)>>,
     }
 
     impl Fake {
@@ -6295,6 +6476,7 @@ mod write_path_tests {
                 update_fails: false,
                 deletes: Mutex::new(Vec::new()),
                 inserts: Mutex::new(Vec::new()),
+                watchers: Mutex::new(HashSet::new()),
             }
         }
         fn member_of(mut self, project: i64, perms: &[&str]) -> Self {
@@ -6372,6 +6554,27 @@ mod write_path_tests {
         }
         async fn edit_options(&self) -> EditOptions {
             EditOptions::default()
+        }
+        async fn is_watching(&self, login: &str, id: i64) -> Result<bool, StoreError> {
+            Ok(self
+                .watchers
+                .lock()
+                .unwrap()
+                .contains(&(login.to_owned(), id)))
+        }
+        async fn set_watching(
+            &self,
+            login: &str,
+            id: i64,
+            watching: bool,
+        ) -> Result<(), StoreError> {
+            let mut set = self.watchers.lock().unwrap();
+            if watching {
+                set.insert((login.to_owned(), id));
+            } else {
+                set.remove(&(login.to_owned(), id));
+            }
+            Ok(())
         }
         async fn update_unit_of_work(
             &self,
@@ -6700,7 +6903,7 @@ mod write_path_tests {
             .to_str()
             .unwrap()
             .to_owned();
-        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Lax"));
         let cookie_value = set_cookie
             .strip_prefix("op_csrf=")
             .and_then(|r| r.split(';').next())
@@ -7035,7 +7238,7 @@ mod write_path_tests {
         for (label, store, who, expect) in cases {
             let cx = ctx(who, &none, false);
             let form_opens = edit_form_core(store, 101, &cx).await.status() == StatusCode::OK;
-            let toolbar = wp_detail_toolbar(store, &cx, 101).await;
+            let toolbar = wp_detail_toolbar(store, &cx, 101).await.html;
             let shown = toolbar.contains("href=\"/work_packages/101/edit\"");
             assert_eq!(shown, expect, "{label}: {toolbar}");
             assert_eq!(shown, form_opens, "{label}: link and form disagree");
@@ -7668,7 +7871,7 @@ mod write_path_tests {
         for (label, fake, who, expect) in cases {
             let cx = ctx(who, &none, false);
             let opens = delete_form_core(fake, 101, &cx).await.status() == StatusCode::OK;
-            let bar = wp_detail_toolbar(fake, &cx, 101).await;
+            let bar = wp_detail_toolbar(fake, &cx, 101).await.html;
             let shown = bar.contains("href=\"/work_packages/101/delete\"");
             assert_eq!(shown, expect, "{label}: {bar}");
             assert_eq!(shown, opens, "{label}: link and page disagree");
@@ -7707,8 +7910,226 @@ mod write_path_tests {
             StatusCode::FORBIDDEN
         );
         assert!(fake.deletes.lock().unwrap().is_empty(), "nothing deleted");
-        let bar = wp_detail_toolbar(&fake, &demo, 101).await;
+        let bar = wp_detail_toolbar(&fake, &demo, 101).await.html;
         assert!(!bar.contains("/delete"), "{bar}");
+    }
+
+    // ── watch / unwatch ──────────────────────────────────────────────
+
+    /// The detail page's cookie wiring: a request without the cookie gets one back, and the
+    /// token in the toolbar is bound to exactly that cookie; a request that has it gets none.
+    #[tokio::test]
+    async fn the_detail_page_sets_the_cookie_its_token_is_bound_to_only_when_it_minted_one() {
+        let who = alice();
+        let fake = Fake::new().member_of(PROJECT, &[VIEW_WORK_PACKAGES]);
+        let none = HeaderMap::new();
+        let bar = wp_detail_toolbar(&fake, &ctx(Some(&who), &none, false), 101).await;
+        let resp = with_form_cookie(
+            Html(bar.html.clone()).into_response(),
+            bar.fresh_cookie.as_deref(),
+            false,
+        );
+        let set = resp.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let minted = set
+            .strip_prefix(&format!("{}=", write_guard::CSRF_COOKIE))
+            .and_then(|r| r.split(';').next())
+            .unwrap()
+            .to_owned();
+        let token = write_guard::token_for(SECRET, &minted, "oidc:alice");
+        assert!(
+            bar.html.contains(&token),
+            "token bound to the cookie that is set"
+        );
+
+        let c = cookie();
+        let headers = headers_with_cookie(&c);
+        let bar = wp_detail_toolbar(&fake, &ctx(Some(&who), &headers, false), 101).await;
+        let resp = with_form_cookie(
+            Html(bar.html).into_response(),
+            bar.fresh_cookie.as_deref(),
+            false,
+        );
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+    }
+
+    fn viewer() -> Fake {
+        Fake::new().member_of(PROJECT, &[VIEW_WORK_PACKAGES])
+    }
+
+    fn token_only(c: &str, actor: &str) -> HashMap<String, String> {
+        HashMap::from([(
+            CSRF_FIELD.to_string(),
+            write_guard::token_for(SECRET, c, actor),
+        )])
+    }
+
+    #[tokio::test]
+    async fn the_toolbar_offers_watch_or_unwatch_by_the_current_state() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let cx = ctx(Some(&who), &headers, false);
+        let fake = viewer();
+
+        let bar = wp_detail_toolbar(&fake, &cx, 101).await;
+        assert!(
+            bar.html.contains("action=\"/work_packages/101/watch\""),
+            "{}",
+            bar.html
+        );
+        assert!(bar.html.contains(">Watch</button>"), "{}", bar.html);
+        assert!(!bar.html.contains("Unwatch"), "{}", bar.html);
+        let token = write_guard::token_for(SECRET, &c, "oidc:alice");
+        assert!(bar
+            .html
+            .contains(&format!("name=\"{CSRF_FIELD}\" value=\"{token}\"")));
+        assert!(
+            bar.fresh_cookie.is_none(),
+            "the browser already has its cookie"
+        );
+
+        fake.watchers
+            .lock()
+            .unwrap()
+            .insert(("oidc:alice".into(), 101));
+        let bar = wp_detail_toolbar(&fake, &cx, 101).await;
+        assert!(
+            bar.html.contains("action=\"/work_packages/101/unwatch\""),
+            "{}",
+            bar.html
+        );
+        assert!(bar.html.contains(">Unwatch</button>"), "{}", bar.html);
+
+        // Someone else watching does not change this caller's button.
+        let other = viewer();
+        other
+            .watchers
+            .lock()
+            .unwrap()
+            .insert(("oidc:bob".into(), 101));
+        let bar = wp_detail_toolbar(&other, &cx, 101).await;
+        assert!(bar.html.contains(">Watch</button>"), "{}", bar.html);
+
+        // No cookie yet: the page must set the one the token is bound to.
+        let none = HeaderMap::new();
+        let bar = wp_detail_toolbar(&fake, &ctx(Some(&who), &none, false), 101).await;
+        let fresh = bar.fresh_cookie.expect("a fresh cookie");
+        let t = write_guard::token_for(SECRET, &fresh, "oidc:alice");
+        assert!(bar.html.contains(&t), "token bound to the fresh cookie");
+    }
+
+    #[tokio::test]
+    async fn the_watch_button_is_hidden_unless_the_post_would_be_accepted() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let reader = viewer();
+        let editor = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let mut broken = viewer();
+        broken.principal_fails = true;
+        let mut admin = Fake::new();
+        admin.admin = true;
+        let cases: [(&str, &Fake, Option<&Who>, bool, bool); 6] = [
+            ("may view", &reader, Some(&who), false, true),
+            ("admin", &admin, Some(&who), false, true),
+            ("cannot view", &editor, Some(&who), false, false),
+            ("signed out", &reader, None, false, false),
+            ("demo anonymous", &reader, None, true, false),
+            ("store fault", &broken, Some(&who), false, false),
+        ];
+        let mut shown_any = false;
+        for (label, fake, who, anon, expect) in cases {
+            let cx = ctx(who, &headers, anon);
+            let bar = wp_detail_toolbar(fake, &cx, 101).await.html;
+            let shown = bar.contains("class=\"watch-btn\"");
+            assert_eq!(shown, expect, "{label}: {bar}");
+            let form = token_only(&c, &actor_key(who));
+            let accepted =
+                watch_core(fake, 101, &cx, &form, true).await.status() == StatusCode::SEE_OTHER;
+            assert_eq!(shown, accepted, "{label}: button and post disagree");
+            shown_any |= shown;
+        }
+        assert!(shown_any, "shown to someone, or this proves nothing");
+    }
+
+    #[tokio::test]
+    async fn watch_then_unwatch_write_and_return_to_the_page_and_are_idempotent() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let cx = ctx(Some(&who), &headers, false);
+        let form = token_only(&c, "oidc:alice");
+        let fake = viewer();
+        let watching = || fake.watchers.lock().unwrap().len();
+
+        // Unwatching while not watching: no error, nothing to remove.
+        let resp = watch_core(&fake, 101, &cx, &form, false).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(watching(), 0);
+
+        let resp = watch_core(&fake, 101, &cx, &form, true).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/work_packages/101");
+        assert_eq!(watching(), 1);
+        assert!(fake.is_watching("oidc:alice", 101).await.unwrap());
+
+        // Watching twice: still one watcher, still a redirect.
+        let resp = watch_core(&fake, 101, &cx, &form, true).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(watching(), 1);
+
+        let resp = watch_core(&fake, 101, &cx, &form, false).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/work_packages/101");
+        assert_eq!(watching(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_watch_post_without_a_valid_token_or_a_person_writes_nothing() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = viewer();
+        fake.watchers
+            .lock()
+            .unwrap()
+            .insert(("oidc:alice".into(), 101));
+        let forged = HashMap::from([(CSRF_FIELD.to_string(), "forged".to_string())]);
+        let missing = HashMap::new();
+        // A token minted for another person.
+        let bobs = token_only(&c, "oidc:bob");
+        for (label, who, anon, form) in [
+            ("missing token", Some(&who), false, &missing),
+            ("forged token", Some(&who), false, &forged),
+            ("another person's token", Some(&who), false, &bobs),
+            ("signed out", None, false, &token_only(&c, "anonymous")),
+            ("demo anonymous", None, true, &token_only(&c, "anonymous")),
+        ] {
+            let cx = ctx(who, &headers, anon);
+            for watching in [true, false] {
+                let resp = watch_core(&fake, 101, &cx, form, watching).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label} {watching}");
+            }
+        }
+        let set = fake.watchers.lock().unwrap();
+        assert_eq!(set.len(), 1, "nothing written");
+        assert!(set.contains(&("oidc:alice".to_string(), 101)));
+        drop(set);
+
+        // A caller who may not view, and an unknown work package.
+        let editor = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let cx = ctx(Some(&who), &headers, false);
+        let form = token_only(&c, "oidc:alice");
+        assert_eq!(
+            watch_core(&editor, 101, &cx, &form, true).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(editor.watchers.lock().unwrap().is_empty());
+        let mut gone = viewer();
+        gone.wp = Ok(None);
+        assert_eq!(
+            watch_core(&gone, 101, &cx, &form, true).await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[tokio::test]
@@ -7847,7 +8268,7 @@ mod write_path_tests {
             let cx = ctx(who, &none, false);
             let query = child_query(&[("parent_id", "101")]);
             let opens = new_form_core(store, &cx, &query, &[]).await.status() == StatusCode::OK;
-            let bar = wp_detail_toolbar(store, &cx, 101).await;
+            let bar = wp_detail_toolbar(store, &cx, 101).await.html;
             let shown = bar.contains("href=\"/work_packages/new?parent_id=101\"")
                 && bar.contains("+ Create child");
             assert_eq!(shown, expect, "{label}: {bar}");

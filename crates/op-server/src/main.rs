@@ -382,6 +382,11 @@ fn build_router_with(
             "/work_packages/:id/edit",
             get(board::work_package_edit_form).post(board::work_package_update),
         )
+        .route("/work_packages/:id/watch", post(board::work_package_watch))
+        .route(
+            "/work_packages/:id/unwatch",
+            post(board::work_package_unwatch),
+        )
         .route("/projects", get(board::project_index))
         .route("/projects/:id", get(board::project_detail))
         .route(
