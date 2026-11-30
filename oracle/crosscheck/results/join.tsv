@@ -1,0 +1,26 @@
+op_api::handlers::work_packages::create_work_package	SPAN	op_api::handlers/::work_packages/::create_work_package().
+op_api::handlers::work_packages::create_work_package_core	SPAN	op_api::handlers/::work_packages/::create_work_package_core().
+op_api::routes::work_packages_router	SPAN	op_api::routes/::work_packages_router().
+op_contracts::base::UserContext::allowed_in_any_project	SPAN	op_contracts::base/::UserContext#::allowed_in_any_project().
+op_contracts::base::UserContext::allowed_in_project	SPELLING	op_contracts::base/::UserContext#::allowed_in_project().
+op_contracts::base::UserContext::is_admin	SPELLING	op_contracts::base/::UserContext#::is_admin().
+op_contracts::work_packages::admission::admit_create	SPAN	op_contracts::work_packages/::admission/::admit_create().
+op_contracts::work_packages::admission::is_writable	SPAN	op_contracts::work_packages/::admission/::is_writable().
+op_contracts::work_packages::admission::rule_for	SPAN	op_contracts::work_packages/::admission/::rule_for().
+op_contracts::work_packages::admission::user_allowed_to_add	SPAN	op_contracts::work_packages/::admission/::user_allowed_to_add().
+op_contracts::work_packages::admission::validate_has_predecessors_or_children	SPAN	op_contracts::work_packages/::admission/::validate_has_predecessors_or_children().
+op_contracts::work_packages::generated_create_admission::ADD_PERMISSION	SPAN	op_contracts::work_packages/::generated_create_admission/::ADD_PERMISSION.
+op_contracts::work_packages::generated_create_admission::ATTRIBUTES	SPAN	op_contracts::work_packages/::generated_create_admission/::ATTRIBUTES.
+op_services::work_packages::create::{CreateWorkPackageService<'a, U>[TraitClause0, TraitClause1]}::admit	SPAN	op_services::work_packages/::create/::impl#::CreateWorkPackageService<'a, U>[]::admit().
+op_services::work_packages::create::{CreateWorkPackageService<'a, U>[TraitClause0, TraitClause1]}::call	SPAN	op_services::work_packages/::create/::impl#::CreateWorkPackageService<'a, U>[]::call().
+op_services::work_packages::mutation::ADD_WORK_PACKAGES	SPAN	op_services::work_packages/::mutation/::ADD_WORK_PACKAGES.
+op_services::work_packages::mutation::CreationStore::create_unit_of_work	SPELLING	op_services::work_packages/::mutation/::CreationStore#::create_unit_of_work().
+op_services::work_packages::mutation::CreationStore::insert_wp	SPELLING	op_services::work_packages/::mutation/::CreationStore#::insert_wp().
+op_services::work_packages::mutation::create	SPAN	op_services::work_packages/::mutation/::create().
+op_services::work_packages::mutation::create_in	SPAN	op_services::work_packages/::mutation/::create_in().
+op_services::work_packages::mutation::impl_CreationStore_for_PgCreateScope::create_unit_of_work	SPAN	op_services::work_packages/::mutation/::impl#::PgCreateScope[]::CreationStore[]::create_unit_of_work().
+op_services::work_packages::mutation::impl_CreationStore_for_PgCreateScope::insert_wp	SPAN	op_services::work_packages/::mutation/::impl#::PgCreateScope[]::CreationStore[]::insert_wp().
+op_services::work_packages::mutation::impl_CreationStore_for_PgMutationStore::create_unit_of_work	SPAN	op_services::work_packages/::mutation/::impl#::PgMutationStore[]::CreationStore[]::create_unit_of_work().
+op_services::work_packages::mutation::may	SPAN	op_services::work_packages/::mutation/::may().
+op_services::work_packages::mutation::{PgMutationStore}::create_then	SPAN	op_services::work_packages/::mutation/::impl#::PgMutationStore[]::create_then().
+sqlx_core::query_as::query_as	UNJOINED	-
