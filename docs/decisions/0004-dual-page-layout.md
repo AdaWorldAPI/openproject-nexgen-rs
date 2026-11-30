@@ -15,10 +15,10 @@ element `opce-wp-split-view` in `frontend/src/app/app.module.ts:401`).
 The two list routes render on the shared `a2ui-layout` grid in `LayoutMode::MainWide` (210px menu |
 centre | 70px rail). The centre carries the `.a2-duo` class, which splits it into two equal planes:
 1920px = 210 + 2 × 820 + 70 (`a2ui-layout` pins this arithmetic in its tests). The two planes are
-`<div class="plane" data-plane="1|2">` inside `<div class="region-center a2-duo">`. The rail is an
-empty `<aside class="region-right_panel … rightmenu" data-region="rail">`; the dual page always
-renders it, whatever the region mask says, because the grid has the column either way. Tool icons
-are a later slice.
+`<div class="plane" data-plane="1|2">` inside `<div class="region-center a2-duo">`. The rail is the
+`<aside class="region-right_panel … rightmenu" data-region="rail">`, holding the tool icons (DP3);
+the dual page always
+renders it, whatever the region mask says, because the grid has the column either way.
 
 - **Left plane (navigator).** Each project is a folder: 📂 when it holds the selected work package
   (or is the only project listed, on `/projects/:id/work_packages`), 📁 otherwise. Beneath it the
@@ -71,6 +71,46 @@ sort.
 
 All three are pure renderers over the rows the list already loaded; no new query.
 
+## DP3 — the tool rail
+
+The 70px rail holds `<nav class="rail-tools" aria-label="Tools">`, a vertical stack of icon links
+(44px tap targets, brand tokens only). Each is a plain link to an existing page, with the text label
+in `title` and `aria-label`, and each is shown only when the caller may use that page. The nav is
+always rendered, empty when nothing applies, so the column stays.
+
+| Icon | Target | Shown when |
+|---|---|---|
+| ✏️ Edit | `/work_packages/<id>/edit` | a work package is selected and signed in and `authorize_update` allows |
+| 🗑️ Delete | `/work_packages/<id>/delete` | a work package is selected and signed in and `authorize_delete` allows |
+| ↗ Open full page | `/work_packages/<id>` | a work package is selected (`?open=` names a work package of the list) |
+| ➕ New work package | `/work_packages/new?project_id=<id>` on `/projects/:id/work_packages`; `/work_packages/new` on `/work_packages` | signed in and `add_work_packages` in an active project |
+
+- **Same checks as the pages.** Edit and Delete use `wp_edit_delete_rights`, the code the detail
+  toolbar uses (`authorize_update`, `authorize_delete`). New on a project's list uses the check
+  `new_form_core` runs for a fixed project (`project_active`, `principal`,
+  `write_guard::may(…, ADD_WORK_PACKAGES)`). The tests assert that the rail and the target page
+  agree for each kind of caller, for New (per project and on the global list), Edit and Delete:
+  the icon is present exactly when the new form, the edit form or the delete confirmation opens.
+  An anonymous caller never gets Edit, Delete or New, also under `OP_ALLOW_ANONYMOUS`.
+- **Global list.** The new form there asks for a project, so New is shown when the caller may add
+  in at least one project. `WpStore::add_grants` answers it in at most two queries, however many
+  projects there are, with `mutation::may`'s rules: an unprovisioned or locked user, or none, gets
+  nothing; an admin may add in every active project (so the icon needs at least one active project
+  on the list); anyone else gets the active projects returned by one query,
+  `MemberRepository::active_project_ids_with_permission`, which joins `members` (the project's own
+  member rows, `entity_type IS NULL`) to `member_roles`, `role_permissions` and `projects WHERE
+  active`. The icon is shown when that set is not empty. The SQL was run against the migrated
+  schema in a scratch PostgreSQL: it returned only the project where a role grants the permission,
+  and left out an archived project, a viewer-only membership, an entity-scoped member and a global
+  member. No test in the suite runs it, because the suite has no Postgres.
+- **Caching.** Both list pages and the work-package detail page are per-user, so they answer with
+  `Cache-Control: private, no-store`. A unit test pins the header helper; the handlers need
+  Postgres and have no handler-level test.
+- **Selection is the list's.** An `open` id that is not in the list shows no work-package tools, as
+  it shows the overview.
+- **Phone width.** The existing phone rule hides the rail (`aside.sidemenu-region.rightmenu`); the
+  selected work package's "Open full page" link remains in the right plane.
+
 ## Decision
 
 The folder navigator is the port's choice for the 820px left plane, with the owner's layout. It is
@@ -81,5 +121,4 @@ Not done: the navigator lists every open work package of the fetched page (at mo
 500) without collapsing folders; a project with thousands of open work packages shows the newest
 500, with the truncation note.
 
-**Revisit when** the tool rail (next slice) needs the planes' data differently, or when a project's
-open work packages outgrow one page and folders must load their children on demand.
+**Revisit when** a project's open work packages outgrow one page and folders must load their children on demand.
