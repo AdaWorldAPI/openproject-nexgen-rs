@@ -1,9 +1,24 @@
 [toolchain]
-# AdaWorldAPI ecosystem-wide pin: rust 1.98.1, the same channel as
-# `AdaWorldAPI/ndarray`, `lance-graph` and `OGAR`. The argon2 fork's
-# `ndarray-simd` feature pulls ndarray master, whose floor is 1.98.
+# AdaWorldAPI ecosystem-wide pin, the same channel as `lance-graph`, `OGAR` and
+# `report-rs`.
 #
-# (An earlier note here said a patch number such as `1.95.1` is not a valid
-# channel. It is: rustup accepts `1.98.1`, and the sibling repos pin it.)
-channel = "1.99.0"
+# Bump log:
+#   1.98.1 → 1.99.0   (earlier).
+#   1.99.0 → 1.100.1  forced, not optional: OGAR `main` (f0ffef2) declares
+#                     `rust-version = "1.100.1"` for ogar-from-ruff, ogar-loco,
+#                     ogar-r2il and ogar-vocab, and this workspace takes OGAR from
+#                     git `branch = "main"` with no Cargo.lock, so on 1.99.0 the
+#                     build stops at dependency resolution ("rustc 1.99.0 is not
+#                     supported by the following packages"). For the same reason a
+#                     1.99.0 baseline could not be built to measure the toolchain
+#                     leg alone; the clippy run on 1.100.1 is recorded in the PR.
+#                     1.100 also breaks sqlx 0.7: `sqlx-postgres` 0.7.4 (the last
+#                     0.7 release) fails with E0277 "the trait bound
+#                     `!: Decode<'_>` is not satisfied" (executor.rs:66,68), the
+#                     never-type fallback now reaching `!`. The workspace moved to
+#                     sqlx 0.8 in the same change; nothing else needed editing.
+#
+# A patch number such as `1.100.1` is a valid channel; rustup installs it.
+# Never auto-track `stable`: bump explicitly after a measured run.
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

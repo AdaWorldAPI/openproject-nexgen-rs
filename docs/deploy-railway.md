@@ -9,8 +9,8 @@
 
 The repository root holds everything Railway needs:
 
-- `Dockerfile`: builds the `openproject-server` binary (crate `op-server`) in a Rust
-  1.99.0 image and runs it in a slim Debian image.
+- `Dockerfile`: builds the `openproject-server` binary (crate `op-server`) with the Rust
+  toolchain `rust-toolchain.toml` pins (1.100.1) and runs it in a slim Debian image.
 - `railway.toml`: tells Railway to use that Dockerfile and to treat `/health/ready` as
   the readiness check.
 
