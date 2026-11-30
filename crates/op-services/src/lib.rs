@@ -30,26 +30,18 @@
 //! }
 //! ```
 
-pub mod result;
 pub mod base;
-pub mod work_packages;
 pub mod projects;
+pub mod result;
 pub mod users;
+pub mod work_packages;
 
 // Re-exports
-pub use result::ServiceResult;
 pub use base::{
-    Callable,
-    ServiceContext,
-    WriteService,
-    CreateService,
-    UpdateService,
-    DeleteService,
-    AsyncWriteService,
-    AsyncCreateService,
-    AsyncUpdateService,
-    AsyncDeleteService,
+    AsyncCreateService, AsyncDeleteService, AsyncUpdateService, AsyncWriteService, Callable,
+    CreateService, DeleteService, ServiceContext, UpdateService, WriteService,
 };
+pub use result::ServiceResult;
 
 // Re-export contract types for convenience
 pub use op_contracts::base as base_contracts;

@@ -7,8 +7,8 @@ use op_contracts::users::{CreateUserContract, CreateUserData, UserData};
 use op_core::error::ValidationErrors;
 use op_core::traits::Id;
 
-use crate::result::ServiceResult;
 use super::UserParams;
+use crate::result::ServiceResult;
 
 /// User status constants
 pub mod status {

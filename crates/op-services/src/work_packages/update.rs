@@ -5,9 +5,9 @@
 use op_contracts::base::UserContext;
 use op_core::traits::Id;
 
-use crate::result::ServiceResult;
 use super::set_attributes::{SetAttributesService, WorkPackageEntity};
 use super::WorkPackageParams;
+use crate::result::ServiceResult;
 
 /// Service for updating work packages
 ///
@@ -154,8 +154,7 @@ mod tests {
         let work_package = create_existing_work_package();
         let service = UpdateWorkPackageService::new(&user);
 
-        let params = WorkPackageParams::new()
-            .with_subject("Updated Subject");
+        let params = WorkPackageParams::new().with_subject("Updated Subject");
 
         let result = service.call(work_package, params);
         assert!(result.is_success());
@@ -190,8 +189,7 @@ mod tests {
         let work_package = WorkPackageEntity::new(1, 1, 1); // No ID = new
         let service = UpdateWorkPackageService::new(&user);
 
-        let params = WorkPackageParams::new()
-            .with_subject("Should Fail");
+        let params = WorkPackageParams::new().with_subject("Should Fail");
 
         let result = service.call(work_package, params);
         assert!(result.is_failure());
@@ -207,8 +205,7 @@ mod tests {
         let work_package = create_existing_work_package();
         let service = UpdateWorkPackageService::new(&user);
 
-        let params = WorkPackageParams::new()
-            .with_subject("Unauthorized Update");
+        let params = WorkPackageParams::new().with_subject("Unauthorized Update");
 
         let result = service.call(work_package, params);
         assert!(result.is_failure());

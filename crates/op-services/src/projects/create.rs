@@ -5,9 +5,9 @@
 use op_contracts::base::UserContext;
 use op_core::traits::Id;
 
-use crate::result::ServiceResult;
-use super::set_attributes::{SetAttributesService, ProjectEntity};
+use super::set_attributes::{ProjectEntity, SetAttributesService};
 use super::ProjectParams;
+use crate::result::ServiceResult;
 
 /// Service for creating projects
 ///
@@ -187,8 +187,7 @@ mod tests {
         let service = CreateProjectService::new(&user);
 
         // Missing name should fail validation
-        let params = ProjectParams::new()
-            .with_identifier("no-name");
+        let params = ProjectParams::new().with_identifier("no-name");
 
         let result = service.call(params);
         assert!(result.is_failure());
@@ -214,7 +213,10 @@ mod tests {
         let project = result.result().unwrap();
         assert_eq!(project.name, "Full Project");
         assert_eq!(project.identifier, "full-project");
-        assert_eq!(project.description, Some("A project with all fields set".to_string()));
+        assert_eq!(
+            project.description,
+            Some("A project with all fields set".to_string())
+        );
         assert!(project.public);
         assert!(project.active);
         assert_eq!(project.parent_id, Some(1));

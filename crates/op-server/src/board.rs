@@ -1912,21 +1912,24 @@ async fn create_core<S: CreationStore>(
     let params = match parse_wp_create(form) {
         Ok(p) => p,
         Err(e) => {
-            return create_unprocessable(&[format!(
-                "{} ({}) is not valid. Expected {}; got “{}”.",
-                caption_for(e.field),
-                e.field,
-                e.expected,
-                e.value
-            )])
+            return create_unprocessable(
+                form,
+                &[format!(
+                    "{} ({}) is not valid. Expected {}; got “{}”.",
+                    caption_for(e.field),
+                    e.field,
+                    e.expected,
+                    e.value
+                )],
+            )
         }
     };
     match mutation::create(store, &caller, params).await {
         Ok(row) => Redirect::to(&format!("/work_packages/{}", row.id)).into_response(),
         Err(MutationError::Unauthenticated) => forbidden(SIGN_IN_TO_EDIT),
         Err(MutationError::Forbidden) => forbidden(NOT_ALLOWED_TO_ADD),
-        Err(MutationError::Invalid(v)) => create_unprocessable(&validation_lines(&v)),
-        Err(MutationError::Unresolved(m)) => create_unprocessable(&[m]),
+        Err(MutationError::Invalid(v)) => create_unprocessable(form, &validation_lines(&v)),
+        Err(MutationError::Unresolved(m)) => create_unprocessable(form, &[m]),
         Err(MutationError::NotFound) => status_page(
             StatusCode::NOT_FOUND,
             "Not found",
@@ -1949,7 +1952,15 @@ fn validation_lines(v: &op_core::error::ValidationErrors) -> Vec<String> {
 }
 
 /// HTTP 422 for a refused create; nothing was saved.
-fn create_unprocessable(lines: &[String]) -> Response {
+fn create_unprocessable(form: &HashMap<String, String>, lines: &[String]) -> Response {
+    // The way back keeps the submitted project, so a form opened for a project reopens for it.
+    let back = match form
+        .get("project_id")
+        .and_then(|p| p.trim().parse::<i64>().ok())
+    {
+        Some(id) => format!("/work_packages/new?project_id={id}"),
+        None => "/work_packages/new".to_string(),
+    };
     let items: String = lines
         .iter()
         .map(|l| format!("<li>{}</li>", esc(l)))
@@ -1957,7 +1968,7 @@ fn create_unprocessable(lines: &[String]) -> Response {
     let body = format!(
         "<main><p class=\"empty\">Could not create the work package. Nothing was saved.</p>\
 <ul class=\"errors\">{items}</ul>\
-<p><a href=\"/work_packages/new\">← Back to the form</a></p></main>"
+<p><a href=\"{back}\">← Back to the form</a></p></main>"
     );
     (
         StatusCode::UNPROCESSABLE_ENTITY,
@@ -4894,5 +4905,54 @@ mod write_path_tests {
             shown_any |= shown;
         }
         assert!(shown_any, "shown to someone, or this proves nothing");
+    }
+
+    /// Demo posture (`OP_ALLOW_ANONYMOUS`): the anonymous visitor may view, and
+    /// nothing offers or accepts a delete (decision 0001 §2).
+    #[tokio::test]
+    async fn the_demo_anonymous_visitor_cannot_delete() {
+        let fake = Fake::new().member_of(PROJECT, &[mutation::DELETE_WORK_PACKAGES]);
+        let c = cookie();
+        let headers = headers_with_cookie(&c);
+        let demo = ctx(None, &headers, true);
+        // In this posture the anonymous principal passes `may`: only the boundary's
+        // anonymous refusal stands between the visitor and the row.
+        assert!(write_guard::may(
+            &Principal::Anonymous { allowed: true },
+            true,
+            mutation::DELETE_WORK_PACKAGES
+        ));
+        let token = HashMap::from([(
+            CSRF_FIELD.to_string(),
+            write_guard::token_for(SECRET, &c, &actor_key(None)),
+        )]);
+        assert_eq!(
+            delete_form_core(&fake, 101, &demo).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            delete_core(&PageStore(&fake), 101, &demo, &token)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(fake.deletes.lock().unwrap().is_empty(), "nothing deleted");
+        let bar = wp_detail_toolbar(&fake, &demo, 101).await;
+        assert!(!bar.contains("/delete"), "{bar}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_create_links_back_to_the_form_for_its_project() {
+        let fake = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let form = create_form(&c, &[("project_id", "10"), ("due_date", "soon")]);
+        let resp = create_core(&PageStore(&fake), &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = body(resp).await;
+        assert!(
+            html.contains("href=\"/work_packages/new?project_id=10\""),
+            "{html}"
+        );
     }
 }

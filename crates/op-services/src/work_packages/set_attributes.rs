@@ -7,8 +7,8 @@ use op_contracts::work_packages::{CreateWorkPackageContract, WorkPackageData};
 use op_core::error::ValidationErrors;
 use op_core::traits::Id;
 
-use crate::result::ServiceResult;
 use super::WorkPackageParams;
+use crate::result::ServiceResult;
 
 /// Work package entity for service operations
 #[derive(Debug, Clone, Default)]
@@ -42,7 +42,7 @@ impl WorkPackageEntity {
             description: None,
             project_id,
             type_id,
-            status_id: 1, // Default status
+            status_id: 1,   // Default status
             priority_id: 2, // Normal priority
             author_id,
             assigned_to_id: None,

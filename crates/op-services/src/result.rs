@@ -101,7 +101,8 @@ impl<T> ServiceResult<T> {
 
     /// Unwrap the result, panicking if it was a failure
     pub fn unwrap(self) -> T {
-        self.result.expect("called unwrap on a failed ServiceResult")
+        self.result
+            .expect("called unwrap on a failed ServiceResult")
     }
 
     /// Unwrap the result or return a default value
@@ -303,8 +304,7 @@ mod tests {
 
     #[test]
     fn test_failure_result() {
-        let result: ServiceResult<i32> =
-            ServiceResult::failure_with_error("field", "is invalid");
+        let result: ServiceResult<i32> = ServiceResult::failure_with_error("field", "is invalid");
         assert!(!result.is_success());
         assert!(result.is_failure());
         assert!(result.result().is_none());
@@ -321,8 +321,7 @@ mod tests {
 
     #[test]
     fn test_map_failure() {
-        let result: ServiceResult<i32> =
-            ServiceResult::failure_with_error("field", "is invalid");
+        let result: ServiceResult<i32> = ServiceResult::failure_with_error("field", "is invalid");
         let mapped = result.map(|n| n * 2);
         assert!(!mapped.is_success());
     }
@@ -337,8 +336,7 @@ mod tests {
 
     #[test]
     fn test_and_then_failure() {
-        let result: ServiceResult<i32> =
-            ServiceResult::failure_with_error("field", "is invalid");
+        let result: ServiceResult<i32> = ServiceResult::failure_with_error("field", "is invalid");
         let chained = result.and_then(|n| ServiceResult::success(n.to_string()));
         assert!(!chained.is_success());
     }
@@ -354,8 +352,7 @@ mod tests {
     #[test]
     fn test_on_failure_callback() {
         let mut called = false;
-        let result: ServiceResult<i32> =
-            ServiceResult::failure_with_error("field", "is invalid");
+        let result: ServiceResult<i32> = ServiceResult::failure_with_error("field", "is invalid");
         result.on_failure(|_| called = true);
         assert!(called);
     }

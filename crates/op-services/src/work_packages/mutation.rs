@@ -347,7 +347,10 @@ async fn authorize_edit<S: MutationStore>(
 /// `app/contracts/model_contract.rb:85-88`). A work package stored without a priority, edited
 /// without setting one, is refused with `priority: blank` before any write
 /// (docs/decisions/0001-journaled-edits.md §1).
-fn validate_update(existing: &WorkPackageRow, dto: &UpdateWorkPackageDto) -> Result<(), MutationError> {
+fn validate_update(
+    existing: &WorkPackageRow,
+    dto: &UpdateWorkPackageDto,
+) -> Result<(), MutationError> {
     if dto.priority_id.or(existing.priority_id).is_none() {
         let mut errors = ValidationErrors::new();
         errors.add("priority", "blank");
@@ -385,12 +388,16 @@ pub async fn authorize_update<S: MutationStore>(
 }
 
 /// Decide whether `caller` may delete work package `id` (`delete_work_packages` in the record's
-/// project).
+/// project). The anonymous caller is refused before any lookup, demo posture or not: a deletion
+/// the history cannot attribute is not applied (docs/decisions/0001-journaled-edits.md §2).
 pub async fn authorize_delete<S: MutationStore>(
     store: &S,
     caller: &Caller,
     id: Id,
 ) -> Result<AuthorizedDelete, MutationError> {
+    if matches!(caller, Caller::Anonymous { .. }) {
+        return Err(MutationError::Unauthenticated);
+    }
     let existing = authorize_record(store, caller, id, DELETE_WORK_PACKAGES).await?;
     Ok(AuthorizedDelete { existing })
 }
@@ -836,8 +843,7 @@ impl DerivationPlan {
         }
         let parent = any(&["parent", "parent_id"]);
         Some(DerivationPlan {
-            totals: parent
-                || any(&["estimated_hours", "remaining_hours", "status", "status_id"]),
+            totals: parent || any(&["estimated_hours", "remaining_hours", "status", "status_id"]),
             done_ratio: parent
                 || any(&[
                     "estimated_hours",
@@ -1261,11 +1267,7 @@ impl PgCreateScope {
     }
 
     pub async fn commit(self) -> Result<(), StoreFailure> {
-        self.tx
-            .into_inner()
-            .commit()
-            .await
-            .map_err(db_failure)
+        self.tx.into_inner().commit().await.map_err(db_failure)
     }
 
     /// Roll back. A failed rollback is not reported: the connection is dropped, which makes the
@@ -1559,9 +1561,18 @@ impl PgCreateScope {
                 }
             }
             let no_cause = serde_json::json!({});
-            let journal_cause = if target == initiator { &no_cause } else { cause };
-            self.write_journal(target, user_id, JOURNAL_AGGREGATION_TIME_MINUTES, journal_cause)
-                .await?;
+            let journal_cause = if target == initiator {
+                &no_cause
+            } else {
+                cause
+            };
+            self.write_journal(
+                target,
+                user_id,
+                JOURNAL_AGGREGATION_TIME_MINUTES,
+                journal_cause,
+            )
+            .await?;
             saved.push(target);
         }
         Ok(saved)
@@ -2005,18 +2016,26 @@ impl PgCreateScope {
         let mut tx = self.tx.lock().await;
 
         // `max_journals`: the last journal, if any (`journable.last_journal` in Ruby).
-        let last: Option<(Id, i32, Id, Id, Option<String>, bool, serde_json::Value, bool)> =
-            sqlx::query_as(
-                "SELECT id, version, data_id, user_id, notes, restricted, cause, \
+        let last: Option<(
+            Id,
+            i32,
+            Id,
+            Id,
+            Option<String>,
+            bool,
+            serde_json::Value,
+            bool,
+        )> = sqlx::query_as(
+            "SELECT id, version, data_id, user_id, notes, restricted, cause, \
                         updated_at >= clock_timestamp() - make_interval(mins => $2::int) \
                  FROM journals WHERE journable_id = $1 AND journable_type = 'WorkPackage' \
                  ORDER BY version DESC LIMIT 1",
-            )
-            .bind(work_package_id)
-            .bind(i32::try_from(aggregation_minutes.max(0)).unwrap_or(i32::MAX))
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(db_failure)?;
+        )
+        .bind(work_package_id)
+        .bind(i32::try_from(aggregation_minutes.max(0)).unwrap_or(i32::MAX))
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_failure)?;
         let last_id = last.as_ref().map_or(0, |l| l.0);
         let last_data_id = last.as_ref().map_or(0, |l| l.2);
 
@@ -2071,8 +2090,7 @@ impl PgCreateScope {
                 aggregation_minutes > 0
                     && *within
                     && *last_user == user_id
-                    && (last_cause.as_object().is_none_or(|c| c.is_empty())
-                        || last_cause == cause)
+                    && (last_cause.as_object().is_none_or(|c| c.is_empty()) || last_cause == cause)
                     && notes.as_deref().is_none_or(str::is_empty)
                     && !*restricted
             },
@@ -2638,7 +2656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_demo_anonymous_opt_in_neither_edits_nor_creates() {
+    async fn the_demo_anonymous_opt_in_neither_edits_creates_nor_deletes() {
         // docs/decisions/0001-journaled-edits.md §2: no anonymous edit, demo posture or not.
         let store = Fake::new();
         let demo = Caller::Anonymous { allowed: true };
@@ -2656,6 +2674,15 @@ mod tests {
             Err(MutationError::Unauthenticated)
         ));
         assert!(store.inserts.lock().unwrap().is_empty());
+        assert!(matches!(
+            delete(&store, &demo, 100).await,
+            Err(MutationError::Unauthenticated)
+        ));
+        assert_eq!(
+            store.find_calls.load(Ordering::SeqCst),
+            0,
+            "delete refused before any lookup too"
+        );
     }
 
     // ── create ───────────────────────────────────────────────────────
@@ -3106,7 +3133,10 @@ mod tests {
     fn plan_follows_update_ancestors_service_derive_attributes() {
         // Not a derivation attribute: nothing (a subject edit).
         assert_eq!(DerivationPlan::for_changes(&[]), None);
-        assert_eq!(DerivationPlan::for_changes(&["subject", "lock_version"]), None);
+        assert_eq!(
+            DerivationPlan::for_changes(&["subject", "lock_version"]),
+            None
+        );
         // Hours and status: both derivations, no former ancestors.
         for a in ["estimated_hours", "remaining_hours", "status_id", "status"] {
             assert_eq!(
@@ -3159,10 +3189,22 @@ mod tests {
 
     #[test]
     fn derive_for_plan_leaves_unselected_derivations_as_loaded() {
-        let own = TotalsInput { estimated_hours: Some(10.0), remaining_hours: Some(5.0), excluded_from_totals: false };
-        let child = TotalsInput { estimated_hours: Some(10.0), remaining_hours: Some(0.0), excluded_from_totals: false };
+        let own = TotalsInput {
+            estimated_hours: Some(10.0),
+            remaining_hours: Some(5.0),
+            excluded_from_totals: false,
+        };
+        let child = TotalsInput {
+            estimated_hours: Some(10.0),
+            remaining_hours: Some(0.0),
+            excluded_from_totals: false,
+        };
         // Stale loaded values, so a recomputation is visible.
-        let loaded = DerivedTotals { estimated_hours: Some(1.0), remaining_hours: Some(1.0), done_ratio: Some(7) };
+        let loaded = DerivedTotals {
+            estimated_hours: Some(1.0),
+            remaining_hours: Some(1.0),
+            done_ratio: Some(7),
+        };
         let all = DerivationPlan::ALL;
         assert_eq!(
             derive_for_plan(all, &own, &[child], &loaded),
@@ -3175,7 +3217,10 @@ mod tests {
             ..DerivationPlan::ALL
         };
         let d = derive_for_plan(only_ratio, &own, &[child], &loaded);
-        assert_eq!((d.estimated_hours, d.remaining_hours, d.done_ratio), (Some(1.0), Some(1.0), Some(0)));
+        assert_eq!(
+            (d.estimated_hours, d.remaining_hours, d.done_ratio),
+            (Some(1.0), Some(1.0), Some(0))
+        );
         // Neither: untouched.
         let none = DerivationPlan {
             totals: false,
@@ -3189,23 +3234,54 @@ mod tests {
     fn switch_to_automatic_mode_needs_the_direct_manual_parent_with_exactly_one_child() {
         // update_ancestors_service.rb:159-176: direct parent, manual, one child.
         assert!(switch_candidate(true, true, 1));
-        assert!(!switch_candidate(false, true, 1), "an ancestor above the direct parent");
+        assert!(
+            !switch_candidate(false, true, 1),
+            "an ancestor above the direct parent"
+        );
         assert!(!switch_candidate(true, false, 1), "already automatic");
         assert!(!switch_candidate(true, true, 2), "another child");
-        assert!(!switch_candidate(true, true, 0), "no child left (the initiator moved away)");
+        assert!(
+            !switch_candidate(true, true, 0),
+            "no child left (the initiator moved away)"
+        );
     }
 
     #[test]
     fn ignore_non_working_days_follows_the_children_except_for_the_initiator_and_manual_ones() {
         // update_ancestors_service.rb:183-199, 250-256.
-        assert!(derive_ignore_non_working_days(false, false, &[false, true], false));
-        assert!(!derive_ignore_non_working_days(false, false, &[false, false], true));
-        assert!(!derive_ignore_non_working_days(false, false, &[false], true), "reset");
-        assert!(derive_ignore_non_working_days(false, false, &[], true), "no child: kept");
+        assert!(derive_ignore_non_working_days(
+            false,
+            false,
+            &[false, true],
+            false
+        ));
+        assert!(!derive_ignore_non_working_days(
+            false,
+            false,
+            &[false, false],
+            true
+        ));
+        assert!(
+            !derive_ignore_non_working_days(false, false, &[false], true),
+            "reset"
+        );
+        assert!(
+            derive_ignore_non_working_days(false, false, &[], true),
+            "no child: kept"
+        );
         assert!(!derive_ignore_non_working_days(false, false, &[], false));
-        assert!(!derive_ignore_non_working_days(false, true, &[true], false), "manual: skipped");
-        assert!(derive_ignore_non_working_days(false, true, &[false], true), "manual: kept");
-        assert!(!derive_ignore_non_working_days(true, false, &[true], false), "initiator: skipped");
+        assert!(
+            !derive_ignore_non_working_days(false, true, &[true], false),
+            "manual: skipped"
+        );
+        assert!(
+            derive_ignore_non_working_days(false, true, &[false], true),
+            "manual: kept"
+        );
+        assert!(
+            !derive_ignore_non_working_days(true, false, &[true], false),
+            "initiator: skipped"
+        );
     }
 
     #[test]
@@ -3214,7 +3290,10 @@ mod tests {
         assert!(derivation_changes(&before, &before).is_empty());
         let mut after = row(1, 5);
         after.subject = "other".into();
-        assert!(derivation_changes(&before, &after).is_empty(), "a subject edit changes none");
+        assert!(
+            derivation_changes(&before, &after).is_empty(),
+            "a subject edit changes none"
+        );
         after.estimated_hours = Some(3.0);
         after.parent_id = Some(9);
         after.status_id = 2;

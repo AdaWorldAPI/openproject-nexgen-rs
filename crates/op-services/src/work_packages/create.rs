@@ -10,9 +10,9 @@ use op_contracts::work_packages::{
 use op_core::error::ValidationErrors;
 use op_core::traits::Id;
 
-use crate::result::ServiceResult;
 use super::set_attributes::{SetAttributesService, WorkPackageEntity};
 use super::WorkPackageParams;
+use crate::result::ServiceResult;
 
 /// Service for creating work packages
 ///
@@ -230,7 +230,11 @@ fn submitted_attributes(p: &WorkPackageParams) -> Vec<&'static str> {
         (p.version_id.is_some(), "target_versions"),
         (p.category_id.is_some(), "category"),
     ];
-    present.iter().filter(|(on, _)| *on).map(|(_, n)| *n).collect()
+    present
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, n)| *n)
+        .collect()
 }
 
 #[cfg(test)]
@@ -353,9 +357,7 @@ mod tests {
         let service = CreateWorkPackageService::new(&user);
 
         // Missing subject
-        let params = WorkPackageParams::new()
-            .with_project_id(1)
-            .with_type_id(1);
+        let params = WorkPackageParams::new().with_project_id(1).with_type_id(1);
 
         let result = service.call(params);
         assert!(result.is_failure());
@@ -432,7 +434,9 @@ mod tests {
             Some(&vec!["cannot_be_automatically_scheduled".to_string()])
         );
         // The same create under the column default (manual) is admitted.
-        assert!(CreateWorkPackageService::new(&user).call(params).is_success());
+        assert!(CreateWorkPackageService::new(&user)
+            .call(params)
+            .is_success());
     }
 
     #[test]
@@ -511,7 +515,9 @@ mod tests {
             .with_subject("In one")
             .with_project_id(1)
             .with_type_id(1);
-        assert!(CreateWorkPackageService::new(&user).call(params).is_failure());
+        assert!(CreateWorkPackageService::new(&user)
+            .call(params)
+            .is_failure());
     }
 
     #[test]
