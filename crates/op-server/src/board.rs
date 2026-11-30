@@ -1722,7 +1722,7 @@ async fn new_form_core<S: WpStore>(
                     StatusCode::NOT_FOUND,
                     "Project not found",
                     "No project has that id.",
-                )
+                );
             }
         },
     };
@@ -1936,7 +1936,7 @@ async fn create_core<S: CreationStore>(
                     e.expected,
                     e.value
                 )],
-            )
+            );
         }
     };
     match mutation::create(store, &caller, params).await {
@@ -2254,12 +2254,13 @@ pub async fn work_package_list(
     };
     let open = open_param(&query);
     let sort = sort_order(&query, "subject");
+    let view = pane_view(&query);
     let one = format!(
         "{BREADCRUMB}{}{}",
-        render_wp_navigator(&page.items, &names, &scope, open, sort),
+        render_wp_navigator(&page.items, &names, &scope, open, sort, &view),
         truncation_note(page.items.len(), page.total)
     );
-    let two = render_wp_preview(&page.items, &names, open);
+    let two = render_wp_preview(&page.items, &names, &scope, open, sort, &view);
     Html(page_shell_duo_at(
         "/work_packages",
         "Work packages",
@@ -2307,16 +2308,17 @@ pub async fn project_work_package_list(
     };
     let open = open_param(&query);
     let sort = sort_order(&query, "subject");
+    let view = pane_view(&query);
     let heading = format!(
         "<p class=\"breadcrumb\"><a href=\"/projects/{id}\">← {}</a></p>",
         esc(&project.name)
     );
     let one = format!(
         "{heading}{}{}",
-        render_wp_navigator(&page.items, &names, &scope, open, sort),
+        render_wp_navigator(&page.items, &names, &scope, open, sort, &view),
         truncation_note(page.items.len(), page.total)
     );
-    let two = render_wp_preview(&page.items, &names, open);
+    let two = render_wp_preview(&page.items, &names, &scope, open, sort, &view);
     Html(page_shell_duo_at(
         "/projects",
         &format!("Work packages — {}", esc(&project.name)),
@@ -2362,21 +2364,145 @@ struct WpNavScope<'a> {
 /// The `?open=…[&sort=…]` link to select work package `id` on `scope`'s list,
 /// keeping the list's sort order.
 fn wp_nav_href(scope: &WpNavScope<'_>, id: i64, sort: Option<bool>) -> String {
-    let sort = match sort {
-        Some(true) => "&sort=subject:asc",
-        Some(false) => "&sort=subject:desc",
+    format!("{}?open={id}{}", scope.base_href, sort_suffix(sort))
+}
+
+/// The `&amp;sort=…` tail that keeps a list's subject order in a link, or nothing.
+///
+/// Every href in this module separates its parameters with `&amp;`, the form HTML
+/// wants for an `&` inside an attribute value.
+fn sort_suffix(sort: Option<bool>) -> &'static str {
+    match sort {
+        Some(true) => "&amp;sort=subject:asc",
+        Some(false) => "&amp;sort=subject:desc",
         None => "",
+    }
+}
+
+/// The link to an overview of the list: `?pane=…`, plus `month=…` for the
+/// calendar when one is given, plus the list's sort.
+fn overview_href(
+    scope: &WpNavScope<'_>,
+    pane: WpPane,
+    month: Option<chrono::NaiveDate>,
+    sort: Option<bool>,
+) -> String {
+    let mut href = format!("{}?pane={}", scope.base_href, pane.key());
+    if let (WpPane::Calendar, Some(m)) = (pane, month) {
+        href.push_str(&format!("&amp;month={}", m.format("%Y-%m")));
+    }
+    href.push_str(sort_suffix(sort));
+    href
+}
+
+/// The parameters that keep a link on the overview the request is showing: none
+/// on the status overview, `pane=board`, or `pane=calendar` with its `month`.
+fn pane_params(view: &WpPaneView) -> Vec<String> {
+    match view.pane {
+        WpPane::Status => Vec::new(),
+        WpPane::Board => vec!["pane=board".to_string()],
+        WpPane::Calendar => {
+            let mut params = vec!["pane=calendar".to_string()];
+            if let Some(m) = view.month {
+                params.push(format!("month={}", m.format("%Y-%m")));
+            }
+            params
+        }
+    }
+}
+
+/// The link a board card or calendar entry uses to select work package `id`: it
+/// carries the overview (`pane`, and `month` for the calendar) with `open` and the
+/// sort, so the detail can lead back to that overview.
+fn wp_pane_href(scope: &WpNavScope<'_>, id: i64, sort: Option<bool>, view: &WpPaneView) -> String {
+    let mut params = vec![format!("open={id}")];
+    params.extend(pane_params(view));
+    format!(
+        "{}?{}{}",
+        scope.base_href,
+        params.join("&amp;"),
+        sort_suffix(sort)
+    )
+}
+
+/// Which overview the right plane shows while no work package is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WpPane {
+    Status,
+    Board,
+    Calendar,
+}
+
+impl WpPane {
+    const ALL: [WpPane; 3] = [WpPane::Status, WpPane::Board, WpPane::Calendar];
+
+    fn key(self) -> &'static str {
+        match self {
+            WpPane::Status => "status",
+            WpPane::Board => "board",
+            WpPane::Calendar => "calendar",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            WpPane::Status => "Status",
+            WpPane::Board => "Board",
+            WpPane::Calendar => "Calendar",
+        }
+    }
+}
+
+/// The overview selection of a list request: the pane and, for the calendar,
+/// the requested month (its first day).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WpPaneView {
+    pane: WpPane,
+    month: Option<chrono::NaiveDate>,
+}
+
+/// `?pane=status|board|calendar` (anything else is `status`) and `?month=YYYY-MM`
+/// (anything else is no month).
+fn pane_view(query: &HashMap<String, String>) -> WpPaneView {
+    let pane = match query.get("pane").map(String::as_str) {
+        Some("board") => WpPane::Board,
+        Some("calendar") => WpPane::Calendar,
+        _ => WpPane::Status,
     };
-    format!("{}?open={id}{sort}", scope.base_href)
+    let month = query.get("month").and_then(|m| parse_month(m));
+    WpPaneView { pane, month }
+}
+
+/// `YYYY-MM` made of ASCII digits only, the year in 1..=9999 and the month in
+/// 1..=12, as the first day of that month; anything else (a sign, a blank, year
+/// 0000, month 13) is `None`.
+fn parse_month(m: &str) -> Option<chrono::NaiveDate> {
+    let (y, mo) = m.split_once('-')?;
+    if y.len() != 4 || mo.len() != 2 || !y.bytes().chain(mo.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (y, mo): (i32, u32) = (y.parse().ok()?, mo.parse().ok()?);
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&mo) {
+        return None;
+    }
+    chrono::NaiveDate::from_ymd_opt(y, mo, 1)
 }
 
 /// The navigator's sort control: newest first (the default), subject A–Z and
 /// subject Z–A, each a plain link that keeps the selection; the current one
-/// is marked `aria-current`.
-fn wp_nav_sort_control(scope: &WpNavScope<'_>, open: Option<i64>, sort: Option<bool>) -> String {
+/// is marked `aria-current`. While the request shows the board or the calendar the
+/// links keep that overview (`pane`, and `month` for the calendar).
+fn wp_nav_sort_control(
+    scope: &WpNavScope<'_>,
+    open: Option<i64>,
+    sort: Option<bool>,
+    view: &WpPaneView,
+) -> String {
     let open = open.map(|id| format!("open={id}"));
+    let pane = pane_params(view);
     let link = |label: &str, value: Option<bool>| {
         let mut params: Vec<String> = open.iter().cloned().collect();
+        params.extend(pane.iter().cloned());
         match value {
             Some(true) => params.push("sort=subject:asc".into()),
             Some(false) => params.push("sort=subject:desc".into()),
@@ -2413,6 +2539,7 @@ fn render_wp_navigator(
     scope: &WpNavScope<'_>,
     open: Option<i64>,
     sort: Option<bool>,
+    view: &WpPaneView,
 ) -> String {
     let rows = open_sorted(wps, names, sort);
     let selected_project =
@@ -2438,7 +2565,7 @@ fn render_wp_navigator(
     }
     sort_by_text(&mut folders, true, |f| f.1.clone());
 
-    let mut html = wp_nav_sort_control(scope, open, sort);
+    let mut html = wp_nav_sort_control(scope, open, sort, view);
     html.push_str("<ul class=\"wp-nav\" data-wp-nav=\"folders\">");
     for (project_id, name) in &folders {
         let members: Vec<&op_db::work_packages::WorkPackageRow> = rows
@@ -2566,9 +2693,12 @@ fn wp_nav_tree(
 fn render_wp_preview(
     wps: &[op_db::work_packages::WorkPackageRow],
     names: &WpListNames<'_>,
+    scope: &WpNavScope<'_>,
     open: Option<i64>,
+    sort: Option<bool>,
+    view: &WpPaneView,
 ) -> String {
-    let rows = open_sorted(wps, names, None);
+    let rows = open_sorted(wps, names, sort);
     if let Some(wp) = open.and_then(|id| rows.iter().find(|w| w.id == id)) {
         let status = names.statuses.iter().find(|s| s.id == wp.status_id);
         let project = names.projects.iter().find(|p| p.id == wp.project_id);
@@ -2600,25 +2730,68 @@ fn render_wp_preview(
             &user(wp.author_id),
             &assignee,
         );
+        // A selection made from the board or the calendar leads back to it.
+        let back = if view.pane == WpPane::Status {
+            String::new()
+        } else {
+            format!(
+                "<p class=\"wp-back\"><a href=\"{}\">← {}</a></p>",
+                overview_href(scope, view.pane, view.month, sort),
+                view.pane.label()
+            )
+        };
         return format!(
-            "<div class=\"wp-preview\" data-wp-preview=\"detail\">{detail}<p><a href=\"/work_packages/{}\">Open full page</a></p></div>",
+            "<div class=\"wp-preview\" data-wp-preview=\"detail\">{back}{detail}<p><a href=\"/work_packages/{}\">Open full page</a></p></div>",
             wp.id
         );
     }
 
+    let tabs = render_wp_pane_tabs(scope, sort, view.pane);
+    let body = match view.pane {
+        WpPane::Status => render_wp_status_overview(&rows, names),
+        WpPane::Board => render_wp_board(&rows, names, scope, sort, view),
+        WpPane::Calendar => render_wp_calendar(&rows, scope, sort, view),
+    };
+    format!(
+        "<div class=\"wp-preview\" data-wp-preview=\"overview\" data-pane=\"{}\">{tabs}{body}</div>",
+        view.pane.key()
+    )
+}
+
+/// The "Status · Board · Calendar" links above an overview; the current one is
+/// marked. They keep the list's sort and drop `open` and `month`.
+fn render_wp_pane_tabs(scope: &WpNavScope<'_>, sort: Option<bool>, current: WpPane) -> String {
+    let links: Vec<String> = WpPane::ALL
+        .iter()
+        .map(|p| {
+            let mark = if *p == current {
+                " aria-current=\"true\""
+            } else {
+                ""
+            };
+            format!(
+                "<a href=\"{}\"{mark}>{}</a>",
+                overview_href(scope, *p, None, sort),
+                p.label()
+            )
+        })
+        .collect();
+    format!("<nav class=\"wp-pane-tabs\">{}</nav>", links.join(" · "))
+}
+
+/// The open statuses in position order, then the ids of statuses the lookup
+/// does not hold that the rows use (so the groups add up to the list).
+fn wp_status_groups(
+    rows: &[&op_db::work_packages::WorkPackageRow],
+    names: &WpListNames<'_>,
+) -> Vec<(i64, String)> {
     let mut open_statuses: Vec<&StatusRow> =
         names.statuses.iter().filter(|s| !s.is_closed).collect();
     open_statuses.sort_by_key(|s| (s.position, s.id));
-    let mut lines = String::new();
-    for s in &open_statuses {
-        let n = rows.iter().filter(|w| w.status_id == s.id).count();
-        lines.push_str(&format!(
-            "<tr data-status=\"{}\"><th scope=\"row\">{}</th><td>{n}</td></tr>",
-            s.id,
-            esc(&s.name)
-        ));
-    }
-    // Statuses the lookup does not hold still count, so the rows add up to the list.
+    let mut groups: Vec<(i64, String)> = open_statuses
+        .iter()
+        .map(|s| (s.id, s.name.clone()))
+        .collect();
     let mut unknown: Vec<i64> = rows
         .iter()
         .map(|w| w.status_id)
@@ -2626,15 +2799,153 @@ fn render_wp_preview(
         .collect();
     unknown.sort_unstable();
     unknown.dedup();
-    for id in unknown {
+    groups.extend(unknown.into_iter().map(|id| (id, format!("#{id}"))));
+    groups
+}
+
+/// The status overview: one row per open status with its work-package count.
+fn render_wp_status_overview(
+    rows: &[&op_db::work_packages::WorkPackageRow],
+    names: &WpListNames<'_>,
+) -> String {
+    let mut lines = String::new();
+    for (id, name) in wp_status_groups(rows, names) {
         let n = rows.iter().filter(|w| w.status_id == id).count();
         lines.push_str(&format!(
-            "<tr data-status=\"{id}\"><th scope=\"row\">#{id}</th><td>{n}</td></tr>"
+            "<tr data-status=\"{id}\"><th scope=\"row\">{}</th><td>{n}</td></tr>",
+            esc(&name)
         ));
     }
     format!(
-        "<div class=\"wp-preview\" data-wp-preview=\"overview\"><h2>Open work packages by status</h2><table class=\"wp-status-overview\"><tbody>{lines}</tbody></table></div>"
+        "<h2>Open work packages by status</h2><table class=\"wp-status-overview\"><tbody>{lines}</tbody></table>"
     )
+}
+
+/// The kanban: one column per status (position order, empty ones included), each
+/// holding its open work packages as cards that select them.
+fn render_wp_board(
+    rows: &[&op_db::work_packages::WorkPackageRow],
+    names: &WpListNames<'_>,
+    scope: &WpNavScope<'_>,
+    sort: Option<bool>,
+    view: &WpPaneView,
+) -> String {
+    let mut html = String::from("<h2>Board</h2><div class=\"wp-board\">");
+    for (id, name) in wp_status_groups(rows, names) {
+        let cards: Vec<&&op_db::work_packages::WorkPackageRow> =
+            rows.iter().filter(|w| w.status_id == id).collect();
+        html.push_str(&format!(
+            "<section class=\"wp-board-col\" data-status=\"{id}\"><h3>{} <span class=\"wp-board-count\">{}</span></h3><ul>",
+            esc(&name),
+            cards.len()
+        ));
+        for w in cards {
+            let mut meta = Vec::new();
+            if let Some(uid) = w.assigned_to_id {
+                meta.push(esc(&names
+                    .users
+                    .iter()
+                    .find(|u| u.id == uid)
+                    .map_or_else(|| format!("#{uid}"), |u| u.full_name())));
+            }
+            if let Some(d) = w.due_date {
+                meta.push(format!("due {}", d.format("%Y-%m-%d")));
+            }
+            let meta = if meta.is_empty() {
+                String::new()
+            } else {
+                format!("<br><small>{}</small>", meta.join(" · "))
+            };
+            html.push_str(&format!(
+                "<li class=\"wp-card\"><a href=\"{}\">#{} {}</a>{meta}</li>",
+                wp_pane_href(scope, w.id, sort, view),
+                w.id,
+                esc(&w.subject)
+            ));
+        }
+        html.push_str("</ul></section>");
+    }
+    html.push_str("</div>");
+    html
+}
+
+/// A month grid (Monday first) of the listed work packages by `due_date`. The
+/// month is `month` (its first day) or, without one, the month of the earliest
+/// due date; with no due date in the list there is only a note.
+fn render_wp_calendar(
+    rows: &[&op_db::work_packages::WorkPackageRow],
+    scope: &WpNavScope<'_>,
+    sort: Option<bool>,
+    view: &WpPaneView,
+) -> String {
+    use chrono::{Datelike, Months, NaiveDate};
+    let Some(earliest) = rows.iter().filter_map(|w| w.due_date).min() else {
+        return "<h2>Calendar</h2><p class=\"note\">No work package in this list has a due date.</p>"
+            .to_string();
+    };
+    let first = view.month.unwrap_or_else(|| {
+        NaiveDate::from_ymd_opt(earliest.year(), earliest.month(), 1).unwrap_or(earliest)
+    });
+    let next_first = first.checked_add_months(Months::new(1));
+    let days = next_first.map_or(31, |n| (n - first).num_days() as u32);
+    let month_href = |d: NaiveDate| overview_href(scope, WpPane::Calendar, Some(d), sort);
+    let mut nav = String::from("<p class=\"wp-cal-nav\">");
+    // Only months whose year is 1..=9999 are offered (the parser accepts no others).
+    if let Some(prev) = first
+        .checked_sub_months(Months::new(1))
+        .filter(|d| d.year() >= 1)
+    {
+        nav.push_str(&format!("<a href=\"{}\">← Previous</a> ", month_href(prev)));
+    }
+    nav.push_str(&format!("<strong>{}</strong>", first.format("%B %Y")));
+    if let Some(next) = next_first.filter(|d| d.year() <= 9999) {
+        nav.push_str(&format!(" <a href=\"{}\">Next →</a>", month_href(next)));
+    }
+    nav.push_str("</p>");
+
+    let mut html = format!("<h2>Calendar</h2>{nav}<table class=\"wp-calendar\"><thead><tr>");
+    for d in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
+        html.push_str(&format!("<th scope=\"col\">{d}</th>"));
+    }
+    html.push_str("</tr></thead><tbody>");
+    let lead = first.weekday().num_days_from_monday();
+    let cells = lead + days;
+    let total = cells.div_ceil(7) * 7;
+    for i in 0..total {
+        if i % 7 == 0 {
+            html.push_str("<tr>");
+        }
+        if i < lead || i >= cells {
+            html.push_str("<td class=\"wp-cal-pad\"></td>");
+        } else {
+            let day = i - lead + 1;
+            let date = first.with_day(day).unwrap_or(first);
+            html.push_str(&format!(
+                "<td data-date=\"{}\"><span class=\"wp-cal-day\">{day}</span>",
+                date.format("%Y-%m-%d")
+            ));
+            let due: Vec<&&op_db::work_packages::WorkPackageRow> =
+                rows.iter().filter(|w| w.due_date == Some(date)).collect();
+            if !due.is_empty() {
+                html.push_str("<ul>");
+                for w in due {
+                    html.push_str(&format!(
+                        "<li><a href=\"{}\">#{} {}</a></li>",
+                        wp_pane_href(scope, w.id, sort, view),
+                        w.id,
+                        esc(&w.subject)
+                    ));
+                }
+                html.push_str("</ul>");
+            }
+            html.push_str("</td>");
+        }
+        if i % 7 == 6 {
+            html.push_str("</tr>");
+        }
+    }
+    html.push_str("</tbody></table>");
+    html
 }
 
 /// How many work packages one list page shows: the newest open ones.
@@ -3573,6 +3884,18 @@ fn page_shell_core(
   ul.wp-nav li.wp-item a[aria-current="true"] {{ background: var(--brand-subtle-bg); box-shadow: inset 3px 0 0 var(--brand-accent); font-weight: 600; }}
   table.wp-status-overview {{ border-collapse: collapse; }}
   table.wp-status-overview th, table.wp-status-overview td {{ text-align: left; padding: 0.3rem 0.75rem; border-top: 1px solid var(--brand-border); }}
+  nav.wp-pane-tabs {{ margin-bottom: 0.75rem; font-size: 0.9rem; }}
+  nav.wp-pane-tabs a[aria-current="true"] {{ font-weight: 700; text-decoration: none; }}
+  .wp-board {{ display: flex; gap: 0.6rem; overflow-x: auto; align-items: flex-start; }}
+  .wp-board-col {{ flex: 0 0 11rem; background: var(--brand-subtle-bg); border-radius: var(--brand-radius-sm); padding: 0.5rem; }}
+  .wp-board-col h3 {{ margin: 0 0 0.4rem; font-size: 0.9rem; }}
+  .wp-board-col ul {{ list-style: none; margin: 0; padding: 0; }}
+  .wp-board-count {{ opacity: 0.7; font-weight: 400; }}
+  li.wp-card {{ background: var(--brand-bg); border: 1px solid var(--brand-border); border-radius: var(--brand-radius-sm); padding: 0.35rem 0.45rem; margin-bottom: 0.35rem; font-size: 0.85rem; }}
+  table.wp-calendar {{ border-collapse: collapse; width: 100%; table-layout: fixed; }}
+  table.wp-calendar th, table.wp-calendar td {{ border: 1px solid var(--brand-border); vertical-align: top; padding: 0.25rem; font-size: 0.8rem; }}
+  table.wp-calendar td {{ height: 4.5rem; overflow: hidden; }}
+  table.wp-calendar ul {{ list-style: none; margin: 0.2rem 0 0; padding: 0; }}
   .empty {{ padding: 3rem 1rem; text-align: center; color: var(--brand-muted); }}
   .breadcrumb {{ margin: 0; padding: 0.6rem 1.25rem 0; font-size: 0.85rem; }}
   .breadcrumb .edit-link {{ margin-left: 0.25rem; }}
@@ -3793,7 +4116,9 @@ mod tests {
         );
         // The scanner itself sees every form it claims to.
         assert_eq!(
-            fixed_colours("a{color:#fff} b{color:#ffff} c{background:rgba(0,0,0,.1)} d{color:hsl(1,2%,3%)} e{color: white;} f{color:#36b37e}"),
+            fixed_colours(
+                "a{color:#fff} b{color:#ffff} c{background:rgba(0,0,0,.1)} d{color:hsl(1,2%,3%)} e{color: white;} f{color:#36b37e}"
+            ),
             ["#fff", "#ffff", "#36b37e", "rgba(", "hsl(", "white"]
         );
     }
@@ -4038,9 +4363,469 @@ mod tests {
         let tables = dual_tables();
         let names = tables.names();
         (
-            render_wp_navigator(wps, &names, scope, open, sort),
-            render_wp_preview(wps, &names, open),
+            render_wp_navigator(
+                wps,
+                &names,
+                scope,
+                open,
+                sort,
+                &WpPaneView {
+                    pane: WpPane::Status,
+                    month: None,
+                },
+            ),
+            render_wp_preview(
+                wps,
+                &names,
+                scope,
+                open,
+                sort,
+                &WpPaneView {
+                    pane: WpPane::Status,
+                    month: None,
+                },
+            ),
         )
+    }
+
+    /// The right plane of the global list with nothing selected, for a pane request.
+    fn pane_preview(
+        wps: &[op_db::work_packages::WorkPackageRow],
+        query: &[(&str, &str)],
+        sort: Option<bool>,
+    ) -> String {
+        let tables = dual_tables();
+        let names = tables.names();
+        let q: HashMap<String, String> = query
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        render_wp_preview(wps, &names, &GLOBAL, None, sort, &pane_view(&q))
+    }
+
+    fn due(
+        mut w: op_db::work_packages::WorkPackageRow,
+        y: i32,
+        m: u32,
+        d: u32,
+    ) -> op_db::work_packages::WorkPackageRow {
+        w.due_date = chrono::NaiveDate::from_ymd_opt(y, m, d);
+        w
+    }
+
+    /// The pane param picks the overview; absent or unknown is the status table.
+    #[test]
+    fn the_pane_param_defaults_to_status_and_unknown_is_status() {
+        let rows = dual_rows();
+        for q in [vec![], vec![("pane", "bogus")], vec![("pane", "status")]] {
+            let html = pane_preview(&rows, &q, None);
+            assert!(html.contains("data-pane=\"status\""), "{html}");
+            assert!(html.contains("wp-status-overview"), "{html}");
+        }
+        let board = pane_preview(&rows, &[("pane", "board")], None);
+        assert!(board.contains("data-pane=\"board\""), "{board}");
+        assert!(!board.contains("wp-status-overview"), "{board}");
+        let cal = pane_preview(&rows, &[("pane", "calendar")], None);
+        assert!(cal.contains("data-pane=\"calendar\""), "{cal}");
+    }
+
+    /// The tabs keep the sort, mark the current pane, and a selected work
+    /// package shows no tabs (the detail replaces the overview).
+    #[test]
+    fn the_pane_tabs_preserve_sort_and_mark_the_current_one() {
+        let html = pane_preview(&dual_rows(), &[("pane", "board")], Some(true));
+        assert!(
+            html.contains("<a href=\"/work_packages?pane=status&amp;sort=subject:asc\">Status</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<a href=\"/work_packages?pane=board&amp;sort=subject:asc\" aria-current=\"true\">Board</a>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<a href=\"/work_packages?pane=calendar&amp;sort=subject:asc\">Calendar</a>"
+            ),
+            "{html}"
+        );
+        assert_eq!(html.matches("aria-current").count(), 1, "{html}");
+        let plain = pane_preview(&dual_rows(), &[], None);
+        assert!(
+            plain.contains("<a href=\"/work_packages?pane=board\">Board</a>"),
+            "{plain}"
+        );
+        let (_, detail) = dual_planes(&dual_rows(), &GLOBAL, Some(101), None);
+        assert!(!detail.contains("wp-pane-tabs"), "{detail}");
+    }
+
+    /// One column per open status in position order (an empty one included);
+    /// cards select with `open=`, keep the pane and the sort and show assignee and due date.
+    #[test]
+    fn the_board_has_a_column_per_status_in_position_order_with_linked_cards() {
+        let mut a = work_package(101, "Parent task", 10, 3, 0);
+        a.assigned_to_id = Some(1);
+        let a = due(a, 2026, 12, 24);
+        let rows = vec![a, work_package(102, "Alpha task", 11, 3, 0)];
+        let html = pane_preview(&rows, &[("pane", "board")], Some(false));
+        // New (position 1) is empty, In progress (3) holds both; Closed has no column.
+        let new = html.find("data-status=\"1\"").expect("New column");
+        let prog = html.find("data-status=\"3\"").expect("In progress column");
+        assert!(new < prog, "{html}");
+        assert_eq!(html.matches("wp-board-col").count(), 2, "{html}");
+        assert!(
+            html.contains("New <span class=\"wp-board-count\">0</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("In progress <span class=\"wp-board-count\">2</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<a href=\"/work_packages?open=101&amp;pane=board&amp;sort=subject:desc\">#101 Parent task</a>"
+            ),
+            "{html}"
+        );
+        assert!(html.contains("due 2026-12-24"), "{html}");
+        assert!(!html.contains("Closed"), "{html}");
+    }
+
+    /// A card subject is escaped.
+    #[test]
+    fn a_board_card_subject_is_escaped() {
+        let rows = vec![work_package(301, "<b>x</b>", 10, 1, 0)];
+        let html = pane_preview(&rows, &[("pane", "board")], None);
+        assert!(!html.contains("<b>x"), "{html}");
+        assert!(html.contains("&lt;b&gt;x&lt;/b&gt;"), "{html}");
+    }
+
+    /// The calendar puts a work package on its due day, starts weeks on Monday and
+    /// pages by `month=` with links that keep the pane and the sort.
+    #[test]
+    fn the_calendar_places_due_work_packages_monday_first_and_pages_by_month() {
+        let rows = vec![
+            due(work_package(101, "Ship it", 10, 1, 0), 2026, 12, 24),
+            work_package(102, "No date", 10, 1, 0),
+        ];
+        let html = pane_preview(&rows, &[("pane", "calendar")], Some(true));
+        // No month given: the earliest due date's month.
+        assert!(html.contains("<strong>December 2026</strong>"), "{html}");
+        let header = html.find(">Mon<").expect("Monday header");
+        assert!(header < html.find(">Sun<").unwrap(), "{html}");
+        // 2026-12-24 is a Thursday; the cell holds the select link, no other cell does.
+        let cell = html.find("data-date=\"2026-12-24\"").expect("due cell");
+        let end = cell + html[cell..].find("</td>").unwrap();
+        assert!(
+            html[cell..end]
+                .contains("href=\"/work_packages?open=101&amp;pane=calendar&amp;sort=subject:asc\">#101 Ship it"),
+            "{html}"
+        );
+        assert_eq!(html.matches("#101 Ship it").count(), 1, "{html}");
+        assert!(!html.contains("No date"), "{html}");
+        // December 2026 starts on a Tuesday: one leading pad cell, 31 day cells.
+        assert_eq!(html.matches("data-date=").count(), 31, "{html}");
+        assert!(
+            html.contains("<tr><td class=\"wp-cal-pad\"></td><td data-date=\"2026-12-01\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "href=\"/work_packages?pane=calendar&amp;month=2026-11&amp;sort=subject:asc\">← Previous"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "href=\"/work_packages?pane=calendar&amp;month=2027-01&amp;sort=subject:asc\">Next →"
+            ),
+            "{html}"
+        );
+        // An explicit month shows that month (and not the due one); junk falls back.
+        let jan = pane_preview(&rows, &[("pane", "calendar"), ("month", "2027-01")], None);
+        assert!(jan.contains("<strong>January 2027</strong>"), "{jan}");
+        assert!(!jan.contains("#101 Ship it"), "{jan}");
+        let junk = pane_preview(&rows, &[("pane", "calendar"), ("month", "2027-13")], None);
+        assert!(junk.contains("<strong>December 2026</strong>"), "{junk}");
+    }
+
+    /// Without any due date there is a note and no grid.
+    #[test]
+    fn the_calendar_without_due_dates_shows_a_note_and_no_grid() {
+        let html = pane_preview(&dual_rows(), &[("pane", "calendar")], None);
+        assert!(
+            html.contains("No work package in this list has a due date."),
+            "{html}"
+        );
+        assert!(!html.contains("wp-calendar"), "{html}");
+    }
+
+    /// A card shows the assignee's full name, not the id.
+    #[test]
+    fn a_card_shows_the_assignees_full_name() {
+        let mut w = work_package(101, "Task", 10, 1, 0);
+        w.assigned_to_id = Some(5);
+        let html = pane_preview(&[w], &[("pane", "board")], None);
+        assert!(html.contains("<small>Ada Lovelace</small>"), "{html}");
+        assert!(!html.contains("#5"), "{html}");
+    }
+
+    /// A status the lookup does not hold is a column named `#id`, so the columns
+    /// still add up to the list.
+    #[test]
+    fn a_status_missing_from_the_lookup_is_a_column_named_by_its_id() {
+        let rows = vec![work_package(101, "Lost", 10, 99, 0)];
+        let html = pane_preview(&rows, &[("pane", "board")], None);
+        assert!(
+            html.contains("#99 <span class=\"wp-board-count\">1</span>"),
+            "{html}"
+        );
+        assert!(html.contains("data-status=\"99\""), "{html}");
+        assert!(html.contains("#101 Lost"), "{html}");
+    }
+
+    /// February 2028 (a leap year) has 29 date cells.
+    #[test]
+    fn february_of_a_leap_year_has_29_date_cells() {
+        let rows = vec![due(work_package(101, "Leap", 10, 1, 0), 2028, 2, 10)];
+        let html = pane_preview(&rows, &[("pane", "calendar")], None);
+        assert!(html.contains("<strong>February 2028</strong>"), "{html}");
+        assert_eq!(html.matches("data-date=").count(), 29, "{html}");
+        assert!(html.contains("data-date=\"2028-02-29\""), "{html}");
+        assert!(!html.contains("data-date=\"2028-03-01\""), "{html}");
+    }
+
+    /// A month that starts on a Monday (June 2026) has no leading pad cell.
+    #[test]
+    fn a_month_starting_on_monday_has_no_leading_pad_cell() {
+        let rows = vec![due(work_package(101, "Mon", 10, 1, 0), 2026, 6, 15)];
+        let html = pane_preview(&rows, &[("pane", "calendar")], None);
+        assert!(
+            html.contains("<tbody><tr><td data-date=\"2026-06-01\">"),
+            "{html}"
+        );
+        assert_eq!(html.matches("data-date=").count(), 30, "{html}");
+    }
+
+    /// Only `YYYY-MM` of ASCII digits, year 1..=9999, month 1..=12 is a month.
+    #[test]
+    fn a_month_is_strictly_four_digits_dash_two_digits_in_range() {
+        let ok = |s: &str| parse_month(s).map(|d| d.format("%Y-%m").to_string());
+        assert_eq!(ok("2026-12").as_deref(), Some("2026-12"));
+        assert_eq!(ok("0001-01").as_deref(), Some("0001-01"));
+        assert_eq!(ok("9999-12").as_deref(), Some("9999-12"));
+        for bad in [
+            "+202-01",
+            "2026-+1",
+            "0000-01",
+            "2026-13",
+            "2026-00",
+            "2026-1",
+            "202-001",
+            " 202-01",
+            "2026-1 ",
+            "20261-1",
+            "",
+            "2026",
+            "2026-01-01",
+        ] {
+            assert_eq!(parse_month(bad), None, "{bad:?}");
+        }
+        // A rejected month falls back to the earliest due date's month.
+        let rows = vec![due(work_package(101, "Ship", 10, 1, 0), 2026, 12, 24)];
+        for bad in ["+202-01", "2026-+1", "0000-01", "2026-13"] {
+            let html = pane_preview(&rows, &[("pane", "calendar"), ("month", bad)], None);
+            assert!(
+                html.contains("<strong>December 2026</strong>"),
+                "{bad}: {html}"
+            );
+        }
+    }
+
+    /// Previous/Next are offered only when the target year is within 1..=9999.
+    #[test]
+    fn paging_stops_at_the_year_bounds() {
+        let rows = vec![due(work_package(101, "Ship", 10, 1, 0), 2026, 12, 24)];
+        let first = pane_preview(&rows, &[("pane", "calendar"), ("month", "0001-01")], None);
+        assert!(first.contains("<strong>January 0001</strong>"), "{first}");
+        assert!(!first.contains("← Previous"), "{first}");
+        assert!(first.contains("month=0001-02\">Next →"), "{first}");
+        let last = pane_preview(&rows, &[("pane", "calendar"), ("month", "9999-12")], None);
+        assert!(last.contains("<strong>December 9999</strong>"), "{last}");
+        assert!(!last.contains("Next →"), "{last}");
+        assert!(last.contains("month=9999-11\">← Previous"), "{last}");
+    }
+
+    /// Board cards and calendar entries follow the requested sort.
+    #[test]
+    fn the_board_and_the_calendar_follow_the_requested_sort() {
+        let rows = vec![
+            due(work_package(101, "beta", 10, 1, 0), 2026, 12, 24),
+            due(work_package(102, "Alpha", 10, 1, 0), 2026, 12, 24),
+            due(work_package(103, "gamma", 10, 1, 0), 2026, 12, 24),
+        ];
+        let order = |html: &str| -> Vec<usize> {
+            ["#102 Alpha", "#101 beta", "#103 gamma"]
+                .iter()
+                .map(|t| html.find(t).expect("subject rendered"))
+                .collect()
+        };
+        for pane in ["board", "calendar"] {
+            let asc = order(&pane_preview(&rows, &[("pane", pane)], Some(true)));
+            assert!(asc[0] < asc[1] && asc[1] < asc[2], "{pane} asc {asc:?}");
+            let desc = order(&pane_preview(&rows, &[("pane", pane)], Some(false)));
+            assert!(
+                desc[0] > desc[1] && desc[1] > desc[2],
+                "{pane} desc {desc:?}"
+            );
+            // No sort: newest id first (gamma 103, Alpha 102, beta 101).
+            let none = order(&pane_preview(&rows, &[("pane", pane)], None));
+            assert!(
+                none[2] < none[0] && none[0] < none[1],
+                "{pane} none {none:?}"
+            );
+        }
+    }
+
+    fn nav_for(query: &[(&str, &str)], open: Option<i64>, sort: Option<bool>) -> String {
+        let tables = dual_tables();
+        let names = tables.names();
+        let q: HashMap<String, String> = query
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        render_wp_navigator(&dual_rows(), &names, &GLOBAL, open, sort, &pane_view(&q))
+    }
+
+    /// On the board or the calendar the sort control stays there (and keeps the
+    /// calendar's month and the selection); the tree links carry no `pane`.
+    #[test]
+    fn the_sort_control_keeps_the_overview() {
+        let board = nav_for(&[("pane", "board")], None, Some(true));
+        assert!(
+            board.contains("<a href=\"/work_packages?pane=board\">Newest</a>"),
+            "{board}"
+        );
+        assert!(
+            board.contains(
+                "<a href=\"/work_packages?pane=board&amp;sort=subject:asc\" aria-current=\"true\">Subject A–Z</a>"
+            ),
+            "{board}"
+        );
+        assert!(
+            board.contains(
+                "<a href=\"/work_packages?pane=board&amp;sort=subject:desc\">Subject Z–A</a>"
+            ),
+            "{board}"
+        );
+        let cal = nav_for(
+            &[("pane", "calendar"), ("month", "2026-11")],
+            Some(101),
+            None,
+        );
+        assert!(
+            cal.contains(
+                "<a href=\"/work_packages?open=101&amp;pane=calendar&amp;month=2026-11&amp;sort=subject:desc\">Subject Z–A</a>"
+            ),
+            "{cal}"
+        );
+        // The status pane adds nothing.
+        let status = nav_for(&[], None, None);
+        assert!(!status.contains("pane="), "{status}");
+        // Navigator tree links never carry the pane.
+        let tree = tree_of(&board);
+        assert!(!tree.contains("pane="), "{tree}");
+        assert!(
+            tree.contains("<a href=\"/work_packages?open=101&amp;sort=subject:asc\">"),
+            "{tree}"
+        );
+    }
+
+    /// Board cards and calendar entries carry the pane (and the calendar's month)
+    /// with `open`.
+    #[test]
+    fn select_links_on_the_overviews_carry_the_pane_and_month() {
+        let rows = vec![due(work_package(101, "Ship", 10, 1, 0), 2026, 12, 24)];
+        let board = pane_preview(&rows, &[("pane", "board")], None);
+        assert!(
+            board.contains("href=\"/work_packages?open=101&amp;pane=board\">#101 Ship"),
+            "{board}"
+        );
+        let cal = pane_preview(
+            &rows,
+            &[("pane", "calendar"), ("month", "2026-12")],
+            Some(true),
+        );
+        assert!(
+            cal.contains(
+                "href=\"/work_packages?open=101&amp;pane=calendar&amp;month=2026-12&amp;sort=subject:asc\">#101 Ship"
+            ),
+            "{cal}"
+        );
+    }
+
+    fn preview_open(query: &[(&str, &str)], open: i64, sort: Option<bool>) -> String {
+        let tables = dual_tables();
+        let names = tables.names();
+        let q: HashMap<String, String> = query
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        render_wp_preview(
+            &dual_rows(),
+            &names,
+            &GLOBAL,
+            Some(open),
+            sort,
+            &pane_view(&q),
+        )
+    }
+
+    /// A selection made from the board or the calendar has a link back to it that
+    /// keeps the scope, the sort and the month; from the status overview it has none.
+    #[test]
+    fn the_detail_leads_back_to_the_overview_it_came_from() {
+        let board = preview_open(&[("pane", "board")], 101, Some(true));
+        assert!(
+            board
+                .contains("<a href=\"/work_packages?pane=board&amp;sort=subject:asc\">← Board</a>"),
+            "{board}"
+        );
+        assert!(board.contains("data-wp-preview=\"detail\""), "{board}");
+        let cal = preview_open(
+            &[("pane", "calendar"), ("month", "2026-11")],
+            101,
+            Some(false),
+        );
+        assert!(
+            cal.contains(
+                "<a href=\"/work_packages?pane=calendar&amp;month=2026-11&amp;sort=subject:desc\">← Calendar</a>"
+            ),
+            "{cal}"
+        );
+        let status = preview_open(&[], 101, Some(true));
+        assert!(!status.contains("wp-back"), "{status}");
+        // The back link is relative to the scope's own list route.
+        let tables = dual_tables();
+        let names = tables.names();
+        let scoped = WpNavScope {
+            base_href: "/projects/10/work_packages",
+            only_project: Some(10),
+        };
+        let q = HashMap::from([("pane".to_string(), "board".to_string())]);
+        let own = render_wp_preview(
+            &dual_rows(),
+            &names,
+            &scoped,
+            Some(101),
+            None,
+            &pane_view(&q),
+        );
+        assert!(
+            own.contains("<a href=\"/projects/10/work_packages?pane=board\">← Board</a>"),
+            "{own}"
+        );
     }
 
     const GLOBAL: WpNavScope<'static> = WpNavScope {
@@ -4275,16 +5060,16 @@ mod tests {
         let rows = dual_rows();
         let (asc, _) = dual_planes(&rows, &GLOBAL, None, Some(true));
         assert!(
-            asc.contains("href=\"/work_packages?open=102&sort=subject:asc\""),
+            asc.contains("href=\"/work_packages?open=102&amp;sort=subject:asc\""),
             "{asc}"
         );
         assert!(
-            asc.contains("href=\"/work_packages?open=103&sort=subject:asc\""),
+            asc.contains("href=\"/work_packages?open=103&amp;sort=subject:asc\""),
             "{asc}"
         );
         let (desc, _) = dual_planes(&rows, &GLOBAL, None, Some(false));
         assert!(
-            desc.contains("href=\"/work_packages?open=102&sort=subject:desc\""),
+            desc.contains("href=\"/work_packages?open=102&amp;sort=subject:desc\""),
             "{desc}"
         );
         let (plain, _) = dual_planes(&rows, &GLOBAL, None, None);
@@ -4296,7 +5081,7 @@ mod tests {
         };
         let (own, _) = dual_planes(&rows, &scoped, None, Some(true));
         assert!(
-            own.contains("href=\"/projects/10/work_packages?open=101&sort=subject:asc\""),
+            own.contains("href=\"/projects/10/work_packages?open=101&amp;sort=subject:asc\""),
             "{own}"
         );
     }
@@ -5767,7 +6552,9 @@ mod write_path_tests {
             for (rights_name, admin, perms) in rights {
                 for (project_active, record_exists) in [(true, true), (false, true), (true, false)]
                 {
-                    let label = format!("{who_name} / {rights_name} / active={project_active} / exists={record_exists}");
+                    let label = format!(
+                        "{who_name} / {rights_name} / active={project_active} / exists={record_exists}"
+                    );
                     let mut store = Fake::new().member_of(PROJECT, perms);
                     store.admin = admin;
                     store.active = Ok(project_active);
