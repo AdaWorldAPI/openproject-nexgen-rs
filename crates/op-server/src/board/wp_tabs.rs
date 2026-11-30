@@ -15,14 +15,35 @@
 //! database; the two handlers resolve names and rows through the same
 //! repositories the JSON handlers use (`op-api` `/work_packages/:id/activities`
 //! → `JournalRepository`, `/relations` → `RelationRepository`).
+//!
+//! # Differences from OpenProject
+//!
+//! * Names (status, users, parent, ...) are resolved without visibility checks;
+//!   OpenProject shows "a non-visible …" for a record the reader may not see.
+//!   The detail page has no per-work-package check either, so neither do these
+//!   tabs.
+//! * A related work package this port cannot load is skipped; OpenProject
+//!   renders a ghost placeholder ("Related work package", "This is not visible
+//!   to you due to permissions.", `ghost_relation_*`) for a non-visible one.
+//! * Journal notes are plain text; OpenProject renders them as markdown.
+//! * Dates print as ISO (`2026-11-01`); OpenProject uses `format_date`
+//!   (`%m/%d/%Y` by default).
+//! * Internal (`restricted`) journals are left out: there is no
+//!   `view_internal_comments` permission here.
+//! * A journal that changed only fields this port does not track and has no
+//!   notes is left out of the list (it would be an empty entry).
+//! * Not built: the files tab, custom-field / attachment / file-link journal
+//!   details, the description diff view, relation editing, and the closest
+//!   relation / date rows of the relations tab. `labels`, `target_versions` and
+//!   `observed_in_versions` are not columns of this port's journal data.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use axum::extract::{Extension, Path, State};
 use axum::http::HeaderMap;
 use axum::response::{Html, IntoResponse, Response};
 use chrono::{DateTime, Utc};
-use std::sync::Arc;
 
 use op_db::journals::{JournalWithWorkPackageData, WorkPackageJournalRow};
 use op_db::repository::Repository;
@@ -41,6 +62,7 @@ use crate::signin::Who;
 use crate::write_guard::PgWpStore;
 
 /// Upper bound on journals / relations read for one page (no paging UI yet).
+/// The activity tab keeps the NEWEST journals when there are more.
 const PAGE_LIMIT: i64 = 1000;
 
 /// The tabs of the full page, in OpenProject's order.
@@ -92,7 +114,8 @@ pub fn tab_bar(id: i64, current: Tab) -> String {
 
 // ── Activity ─────────────────────────────────────────────────────────
 
-/// Display names for the ids a journal diff mentions.
+/// Display names for the ids a journal diff mentions. `user` also holds the
+/// journal authors; `parent` holds parent work package subjects.
 #[derive(Debug, Default)]
 pub struct Names {
     pub status: HashMap<i64, String>,
@@ -102,10 +125,14 @@ pub struct Names {
     pub user: HashMap<i64, String>,
     pub category: HashMap<i64, String>,
     pub version: HashMap<i64, String>,
+    pub parent: HashMap<i64, String>,
 }
 
-fn named(map: &HashMap<i64, String>, id: i64) -> String {
-    map.get(&id).cloned().unwrap_or_else(|| format!("#{id}"))
+/// A named association whose record is missing reads as blank, so the sentence
+/// becomes "set to" / "deleted" (OpenProject's `NamedAssociation` renders a
+/// missing object as an empty value, then `render_ternary_detail_text`).
+fn named(map: &HashMap<i64, String>, id: i64) -> Option<String> {
+    map.get(&id).cloned()
 }
 
 /// OpenProject's ternary detail text (`JournalFormatter::Base#render_ternary_detail_text`,
@@ -139,31 +166,49 @@ fn text_sentence(label: &str, old: bool, new: bool) -> String {
     }
 }
 
+/// Push a sentence when `old != new`; `show` maps a value to its text, `None`
+/// meaning blank.
 fn diff<T: PartialEq>(
     out: &mut Vec<String>,
     label: &str,
     old: Option<T>,
     new: Option<T>,
-    show: impl Fn(T) -> String,
+    show: impl Fn(T) -> Option<String>,
 ) {
     if old != new {
-        out.push(sentence(label, old.map(&show), new.map(show)));
+        out.push(sentence(label, old.and_then(&show), new.and_then(show)));
     }
 }
 
+/// `ChronicDuration` formatter, approximated as `3.5h`.
 fn hours(h: f64) -> String {
     let s = format!("{h:.2}");
     format!("{}h", s.trim_end_matches('0').trim_end_matches('.'))
 }
 
+fn diff_hours(out: &mut Vec<String>, label: &str, old: Option<f64>, new: Option<f64>) {
+    diff(
+        out,
+        label,
+        old.map(f64::to_bits),
+        new.map(f64::to_bits),
+        |b| Some(hours(f64::from_bits(b))),
+    );
+}
+
+fn percent(p: i32) -> Option<String> {
+    Some(format!("{p}%"))
+}
+
 /// The detail sentences of journal `cur` against its predecessor `prev`
 /// (`Journal#details` is the data diff of consecutive versions). Labels are
-/// OpenProject's `human_attribute_name`s (`config/locales/en.yml:551-640`,
-/// `Status`, `Assignee`, `Start date`, `Finish date`, `% Complete`, ...); the
-/// value shapes follow the formatters registered in
+/// OpenProject's `human_attribute_name`s, which live in the top-level
+/// `activerecord.attributes` of `config/locales/en.yml` (`assigned_to` "Assignee"
+/// :2585, `estimated_hours` "Work" :2616, `responsible` "Accountable" :2655, ...);
+/// the value shapes follow the formatters registered in
 /// `app/models/work_package/journalized.rb:108-143` (named association, public
-/// named association, datetime, plaintext, percentage, duration, diff).
-/// Columns this port does not model get `<label> changed`, never invented text.
+/// named association, datetime, plaintext, percentage, duration, diff,
+/// schedule_manually, ignore_non_working_days).
 pub fn change_sentences(
     prev: &WorkPackageJournalRow,
     cur: &WorkPackageJournalRow,
@@ -175,7 +220,7 @@ pub fn change_sentences(
         "Subject",
         Some(prev.subject.clone()),
         Some(cur.subject.clone()),
-        |s| s,
+        Some,
     );
     diff(
         &mut out,
@@ -220,7 +265,7 @@ pub fn change_sentences(
         |i| named(&n.project, i),
     );
     diff(&mut out, "Parent", prev.parent_id, cur.parent_id, |i| {
-        format!("#{i}")
+        named(&n.parent, i)
     });
     diff(
         &mut out,
@@ -237,27 +282,46 @@ pub fn change_sentences(
         "Start date",
         prev.start_date,
         cur.start_date,
-        |d| d.to_string(),
+        |d| Some(d.to_string()),
     );
     diff(&mut out, "Finish date", prev.due_date, cur.due_date, |d| {
-        d.to_string()
+        Some(d.to_string())
     });
     diff(&mut out, "Duration", prev.duration, cur.duration, |d| {
-        format!("{d} day{}", if d == 1 { "" } else { "s" })
+        Some(format!("{d} day{}", if d == 1 { "" } else { "s" }))
     });
-    diff(
+    diff_hours(&mut out, "Work", prev.estimated_hours, cur.estimated_hours);
+    diff_hours(
         &mut out,
-        "Work",
-        prev.estimated_hours.map(f64::to_bits),
-        cur.estimated_hours.map(f64::to_bits),
-        |b| hours(f64::from_bits(b)),
+        "Total work",
+        prev.derived_estimated_hours,
+        cur.derived_estimated_hours,
+    );
+    diff_hours(
+        &mut out,
+        "Remaining work",
+        prev.remaining_hours,
+        cur.remaining_hours,
+    );
+    diff_hours(
+        &mut out,
+        "Total remaining work",
+        prev.derived_remaining_hours,
+        cur.derived_remaining_hours,
     );
     diff(
         &mut out,
         "% Complete",
         prev.done_ratio,
         cur.done_ratio,
-        |p| format!("{p}%"),
+        percent,
+    );
+    diff(
+        &mut out,
+        "Total % complete",
+        prev.derived_done_ratio,
+        cur.derived_done_ratio,
+        percent,
     );
     // Blank and absent are the same fact (OpenProject's `value.blank?`).
     let text = |d: &Option<String>| d.clone().filter(|s| !s.trim().is_empty());
@@ -269,46 +333,35 @@ pub fn change_sentences(
             new_d.is_some(),
         ));
     }
-    // Not modelled by this port: named, not described.
-    let generic = |out: &mut Vec<String>, label: &str, changed: bool| {
-        if changed {
-            out.push(format!("<strong>{}</strong> changed", esc(label)));
-        }
-    };
-    generic(
-        &mut out,
-        "Manual scheduling",
-        prev.schedule_manually != cur.schedule_manually,
-    );
-    generic(
-        &mut out,
-        "Ignore non working days",
-        prev.ignore_non_working_days != cur.ignore_non_working_days,
-    );
-    generic(
-        &mut out,
-        "Total work",
-        prev.derived_estimated_hours.map(f64::to_bits)
-            != cur.derived_estimated_hours.map(f64::to_bits),
-    );
-    generic(
-        &mut out,
-        "Total remaining work",
-        prev.derived_remaining_hours.map(f64::to_bits)
-            != cur.derived_remaining_hours.map(f64::to_bits),
-    );
-    generic(
-        &mut out,
-        "Total % complete",
-        prev.derived_done_ratio != cur.derived_done_ratio,
-    );
-    if prev.author_id != cur.author_id {
-        out.push(sentence(
-            "Author",
-            Some(named(&n.user, prev.author_id)),
-            Some(named(&n.user, cur.author_id)),
-        ));
+    // `ScheduleManually`: `text_journal_label_value` ("%{label} %{value}") with
+    // `work_packages.datepicker_modal.mode.title` ("Scheduling mode") and
+    // `scheduling.manual` / `scheduling.automatic` ("set to Manual" / "set to
+    // Automatic"); the value is not italicised.
+    if prev.schedule_manually != cur.schedule_manually {
+        let mode = if cur.schedule_manually.unwrap_or(false) {
+            "Manual"
+        } else {
+            "Automatic"
+        };
+        out.push(format!("<strong>Scheduling mode</strong> set to {mode}"));
     }
+    // `IgnoreNonWorkingDays`: label `include_non_working_days.title` ("Working
+    // days"); the new value is `.true` / `.false`, rendered as "set to".
+    if prev.ignore_non_working_days != cur.ignore_non_working_days {
+        let value = if cur.ignore_non_working_days {
+            "include non-working days"
+        } else {
+            "working days only"
+        };
+        out.push(sentence("Working days", None, Some(value.to_string())));
+    }
+    diff(
+        &mut out,
+        "Author",
+        Some(prev.author_id),
+        Some(cur.author_id),
+        |i| named(&n.user, i),
+    );
     out
 }
 
@@ -326,18 +379,22 @@ pub struct ActivityEntry {
 
 /// Entries oldest first, which is OpenProject's default
 /// (`default_comment_sort_order: asc`, `config/constants/settings/definition.rb:387`;
-/// "Newest at the bottom", `config/locales/en.yml` `label_sort_asc`). Each
-/// journal diffs against the previous version in the full list, including an
-/// internal (`restricted`) journal, which is itself left out of the page: this
-/// port has no `view_internal_comments` permission to show it under.
+/// "Newest at the bottom", `config/locales/en.yml` `label_sort_asc`).
+///
+/// Each journal diffs against the previous version in the list; `base` is the
+/// data of the journal just before the first one given (the extra row the
+/// repository returns when the list is cut), so the oldest shown entry still
+/// has a correct diff. Without a base, an entry other than version 1 shows no
+/// details rather than a wrong diff. An internal (`restricted`) journal is
+/// itself left out, as is one with neither details nor notes.
 pub fn build_entries(
+    base: Option<&WorkPackageJournalRow>,
     journals: &[JournalWithWorkPackageData],
-    authors: &HashMap<i64, String>,
     names: &Names,
 ) -> Vec<ActivityEntry> {
     let mut sorted: Vec<&JournalWithWorkPackageData> = journals.iter().collect();
     sorted.sort_by_key(|j| j.journal.version);
-    let mut prev: Option<&WorkPackageJournalRow> = None;
+    let mut prev: Option<&WorkPackageJournalRow> = base;
     let mut out = Vec::new();
     for j in sorted {
         let created = j.journal.version < 2;
@@ -351,12 +408,20 @@ pub fn build_entries(
         if j.journal.restricted {
             continue;
         }
+        let notes = j.journal.notes.clone().filter(|s| !s.trim().is_empty());
+        if !created && changes.is_empty() && notes.is_none() {
+            continue;
+        }
         let at: DateTime<Utc> = j.journal.created_at;
         out.push(ActivityEntry {
             version: j.journal.version,
-            author: named(authors, j.journal.user_id),
+            author: names
+                .user
+                .get(&j.journal.user_id)
+                .cloned()
+                .unwrap_or_else(|| format!("#{}", j.journal.user_id)),
             when: at.format("%Y-%m-%d %H:%M UTC").to_string(),
-            notes: j.journal.notes.clone().filter(|s| !s.trim().is_empty()),
+            notes,
             created,
             changes,
         });
@@ -365,12 +430,20 @@ pub fn build_entries(
 }
 
 /// The activity tab body: version, author, date, change sentences, notes.
-pub fn render_activity(entries: &[ActivityEntry]) -> String {
+/// `cut` is `(shown, total)` when older journals were not read.
+pub fn render_activity(entries: &[ActivityEntry], cut: Option<(i64, i64)>) -> String {
+    let note = match cut {
+        Some((shown, total)) => {
+            format!("<p class=\"cut\">Showing the newest {shown} of {total} changes</p>")
+        }
+        None => String::new(),
+    };
     if entries.is_empty() {
-        return "<section class=\"wp-activity\"><p class=\"empty\">No activity to display</p></section>"
-            .to_string();
+        return format!(
+            "<section class=\"wp-activity\">{note}<p class=\"empty\">No activity to display</p></section>"
+        );
     }
-    let mut out = String::from("<section class=\"wp-activity\"><ol class=\"journals\">");
+    let mut out = format!("<section class=\"wp-activity\">{note}<ol class=\"journals\">");
     for e in entries {
         // OpenProject's anchor is `activity-{version - 1}` (`JournalRow::anchor`).
         out.push_str(&format!(
@@ -405,29 +478,43 @@ pub fn render_activity(entries: &[ActivityEntry]) -> String {
 
 // ── Relations ────────────────────────────────────────────────────────
 
-/// `(type, label, order)` in `Relation::TYPES` order (`app/models/relation.rb:54-99`);
-/// the label is the `name` (`label_*`, `config/locales/en.yml`) of the type read
-/// from the work package that is the `from` side. `order` is OpenProject's
-/// `order`, which sorts the relations tab.
-const RELATION_TYPES: [(&str, &str, u8); 11] = [
-    ("relates", "related to", 1),
-    ("follows", "follows", 7),
-    ("precedes", "precedes", 6),
-    ("duplicates", "duplicates", 6),
-    ("duplicated", "duplicated by", 7),
-    ("blocks", "blocks", 4),
-    ("blocked", "blocked by", 5),
-    ("includes", "includes", 8),
-    ("partof", "part of", 9),
-    ("requires", "requires", 10),
-    ("required", "required", 11),
+/// `(type, group title)` in `Relation::ORDERED_TYPES` order, which is the order
+/// of `Relation::TYPES.keys` (`app/models/relation.rb:50-52,54-99,101`;
+/// `relations_mediator.rb` `relation_groups` maps over `ORDERED_TYPES`), followed
+/// by parent and child. The title is the group's
+/// `work_package_relations_tab.relations.label_<type>_plural` with `upcase_first`
+/// (`index_component.html.erb:47`; `config/locales/en.yml:8370-8410`), checked
+/// string by string: relates "related to", follows "predecessors (before)",
+/// precedes "successors (after)", duplicates "duplicates", duplicated
+/// "duplicated by", blocks "blocks", blocked "blocked by", includes "includes",
+/// partof "part of", requires "requires", required "required by".
+const RELATION_TYPES: [(&str, &str); 11] = [
+    ("relates", "Related to"),
+    ("follows", "Predecessors (before)"),
+    ("precedes", "Successors (after)"),
+    ("duplicates", "Duplicates"),
+    ("duplicated", "Duplicated by"),
+    ("blocks", "Blocks"),
+    ("blocked", "Blocked by"),
+    ("includes", "Includes"),
+    ("partof", "Part of"),
+    ("requires", "Requires"),
+    ("required", "Required by"),
 ];
+
+/// Rank and title of the hierarchy groups, after the relation types
+/// (`ORDERED_TYPES = [*TYPES.keys, TYPE_PARENT, TYPE_CHILD]`; titles
+/// `label_parent_plural` "parent", `label_child_plural` "children").
+const PARENT_RANK: usize = RELATION_TYPES.len();
+const CHILD_RANK: usize = RELATION_TYPES.len() + 1;
 
 /// One related work package.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RelatedItem {
+    pub relation_id: i64,
     pub other_id: i64,
     pub subject: String,
+    /// Only for follows / precedes (`relation_component.rb:89-90`, `:125-126`).
     pub lag: Option<i32>,
     pub description: Option<String>,
 }
@@ -441,16 +528,27 @@ pub struct RelationGroup {
 
 /// Group the relations of work package `wp_id` by the type as seen from it:
 /// a row whose `from` is `wp_id` keeps its type, a row whose `to` is `wp_id`
-/// reads as the symmetric type (`Relation::TYPES[..][:sym]`, mirrored by
+/// reads as the symmetric type (`Relation#relation_type_for`, mirrored by
 /// `relation_type::symmetric_type`), so `A blocks B` shows as "blocks" on A and
-/// "blocked by" on B. Groups follow OpenProject's `order`. A related work
-/// package missing from `subjects` is left out (it cannot be linked or named).
+/// "blocked by" on B. Groups follow `ORDERED_TYPES`; items inside a group are
+/// ordered by relation id, then related id (`RelationItem#order_key`). A related
+/// work package missing from `subjects` is left out (it cannot be linked or
+/// named). `parent` and `children` are `(id, subject)` pairs.
 pub fn group_relations(
     wp_id: i64,
     rels: &[RelationRow],
     subjects: &HashMap<i64, String>,
+    parent: Option<(i64, String)>,
+    children: &[(i64, String)],
 ) -> Vec<RelationGroup> {
     let mut groups: Vec<(usize, String, Vec<RelatedItem>)> = Vec::new();
+    let mut add = |rank: usize, label: String, item: RelatedItem| match groups
+        .iter_mut()
+        .find(|(rk, l, _)| *rk == rank && *l == label)
+    {
+        Some((_, _, items)) => items.push(item),
+        None => groups.push((rank, label, vec![item])),
+    };
     for r in rels {
         let (other_id, kind) = if r.from_id == wp_id {
             (r.to_id, r.relation_type.as_str())
@@ -468,32 +566,50 @@ pub fn group_relations(
         let Some(subject) = subjects.get(&other_id) else {
             continue;
         };
-        let (rank, label) = match RELATION_TYPES.iter().position(|(t, _, _)| *t == kind) {
+        let (rank, label) = match RELATION_TYPES.iter().position(|(t, _)| *t == kind) {
             Some(i) => (i, RELATION_TYPES[i].1.to_string()),
-            None => (RELATION_TYPES.len(), kind.to_string()),
+            None => (CHILD_RANK + 1, kind.to_string()),
         };
-        let item = RelatedItem {
-            other_id,
-            subject: subject.clone(),
-            lag: r.lag,
-            description: r.description.clone().filter(|d| !d.trim().is_empty()),
-        };
-        match groups
-            .iter_mut()
-            .find(|(rk, l, _)| *rk == rank && *l == label)
-        {
-            Some((_, _, items)) => items.push(item),
-            None => groups.push((rank, label, vec![item])),
-        }
+        let has_lag = matches!(kind, "follows" | "precedes");
+        add(
+            rank,
+            label,
+            RelatedItem {
+                relation_id: r.id,
+                other_id,
+                subject: subject.clone(),
+                lag: r.lag.filter(|l| has_lag && *l != 0),
+                description: r.description.clone().filter(|d| !d.trim().is_empty()),
+            },
+        );
     }
-    groups.sort_by_key(|(rank, _, _)| {
-        let order = RELATION_TYPES.get(*rank).map_or(u8::MAX, |t| t.2);
-        (order, *rank)
-    });
+    let hier = |(id, subject): &(i64, String)| RelatedItem {
+        relation_id: 0,
+        other_id: *id,
+        subject: subject.clone(),
+        lag: None,
+        description: None,
+    };
+    if let Some(p) = &parent {
+        add(PARENT_RANK, "Parent".to_string(), hier(p));
+    }
+    for c in children {
+        add(CHILD_RANK, "Children".to_string(), hier(c));
+    }
+    groups.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     groups
         .into_iter()
-        .map(|(_, label, items)| RelationGroup { label, items })
+        .map(|(_, label, mut items)| {
+            items.sort_by_key(|i| (i.relation_id, i.other_id));
+            RelationGroup { label, items }
+        })
         .collect()
+}
+
+/// `Lag: N days` / `Lag: 1 day` (`relation_component.rb:125-126`,
+/// `work_package_relations_tab.lag.subject`, `datetime.distance_in_words.x_days`).
+fn lag_text(lag: i32) -> String {
+    format!("Lag: {lag} day{}", if lag == 1 { "" } else { "s" })
 }
 
 /// The relations tab body: one heading per group, each related work package a
@@ -515,11 +631,8 @@ pub fn render_relations(groups: &[RelationGroup]) -> String {
                 esc(&i.subject),
                 id = i.other_id
             ));
-            if let Some(lag) = i.lag.filter(|l| *l != 0) {
-                out.push_str(&format!(
-                    " <span class=\"lag\">(lag {lag} day{})</span>",
-                    if lag.abs() == 1 { "" } else { "s" }
-                ));
+            if let Some(lag) = i.lag {
+                out.push_str(&format!(" <span class=\"lag\">{}</span>", lag_text(lag)));
             }
             if let Some(d) = &i.description {
                 out.push_str(&format!(" <span class=\"description\">{}</span>", esc(d)));
@@ -554,11 +667,9 @@ pub async fn work_package_relations(
     tab_page(id, Tab::Relations, state, headers, who).await
 }
 
-/// Collect the display names a set of journals mentions.
-async fn resolve_names(
-    pool: &sqlx::PgPool,
-    journals: &[JournalWithWorkPackageData],
-) -> (Names, HashMap<i64, String>) {
+/// Collect the display names a set of journals mentions (one pass; users and
+/// journal authors share one lookup, parent subjects one batch query).
+async fn resolve_names(pool: &sqlx::PgPool, journals: &[JournalWithWorkPackageData]) -> Names {
     let mut status = HashSet::new();
     let mut types = HashSet::new();
     let mut priority = HashSet::new();
@@ -566,9 +677,9 @@ async fn resolve_names(
     let mut users = HashSet::new();
     let mut category = HashSet::new();
     let mut version = HashSet::new();
-    let mut authors = HashSet::new();
+    let mut parents = HashSet::new();
     for j in journals {
-        authors.insert(j.journal.user_id);
+        users.insert(j.journal.user_id);
         let Some(d) = &j.data else { continue };
         status.insert(d.status_id);
         types.insert(d.type_id);
@@ -579,6 +690,7 @@ async fn resolve_names(
         users.extend(d.responsible_id);
         category.extend(d.category_id);
         version.extend(d.version_id);
+        parents.extend(d.parent_id);
     }
     let mut names = Names::default();
     for id in status {
@@ -616,19 +728,19 @@ async fn resolve_names(
             names.version.insert(id, r.name);
         }
     }
-    let mut author_names = HashMap::new();
-    for id in authors {
-        if let Ok(Some(r)) = UserRepository::new(pool.clone()).find_by_id(id).await {
-            author_names.insert(id, r.full_name());
-        }
+    let parents: Vec<i64> = parents.into_iter().collect();
+    if let Ok(rows) = op_db::WorkPackageRepository::new(pool.clone())
+        .find_subjects(&parents)
+        .await
+    {
+        names.parent.extend(rows);
     }
-    (names, author_names)
+    names
 }
 
 /// Shared page for the non-overview tabs: the same existence check (404 for an
 /// unknown id) and the same toolbar as the detail page, so the view permission
-/// is the detail page's. The detail page carries no per-work-package
-/// visibility check, so neither do these tabs.
+/// is the detail page's.
 async fn tab_page(
     id: i64,
     tab: Tab,
@@ -639,34 +751,33 @@ async fn tab_page(
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Work package", "this page").into_response();
     };
-    let wp = match lookup(
-        op_db::WorkPackageRepository::new(pool.clone())
-            .find_by_id(id)
-            .await,
-        "Work package",
-        id,
-    ) {
+    let wp_repo = op_db::WorkPackageRepository::new(pool.clone());
+    let wp = match lookup(wp_repo.find_by_id(id).await, "Work package", id) {
         Ok(wp) => wp,
         Err(resp) => return resp,
     };
 
     let body = match tab {
         Tab::Activity => {
-            let journals = match JournalRepository::new(pool.clone())
-                .find_work_package_journals_with_data(
-                    id,
-                    Pagination {
-                        limit: PAGE_LIMIT,
-                        offset: 0,
-                    },
-                )
+            // The newest journals; when cut, the first row is the diff base of
+            // the oldest one shown and is not displayed itself.
+            let (journals, total) = match JournalRepository::new(pool.clone())
+                .find_newest_work_package_journals_with_data(id, PAGE_LIMIT)
                 .await
             {
-                Ok(r) => r.items,
+                Ok(r) => r,
                 Err(e) => return internal_error(e),
             };
-            let (names, authors) = resolve_names(&pool, &journals).await;
-            render_activity(&build_entries(&journals, &authors, &names))
+            let cut = total > PAGE_LIMIT;
+            let (base, shown) = match journals.split_first() {
+                Some((first, rest)) if cut => (first.data.as_ref(), rest),
+                _ => (None, journals.as_slice()),
+            };
+            let names = resolve_names(&pool, &journals).await;
+            render_activity(
+                &build_entries(base, shown, &names),
+                cut.then_some((PAGE_LIMIT, total)),
+            )
         }
         Tab::Relations => {
             let rels = match RelationRepository::new(pool.clone())
@@ -682,20 +793,24 @@ async fn tab_page(
                 Ok(r) => r.items,
                 Err(e) => return internal_error(e),
             };
-            let mut subjects = HashMap::new();
-            for r in &rels {
-                let other = if r.from_id == id { r.to_id } else { r.from_id };
-                if subjects.contains_key(&other) {
-                    continue;
-                }
-                if let Ok(Some(w)) = op_db::WorkPackageRepository::new(pool.clone())
-                    .find_by_id(other)
-                    .await
-                {
-                    subjects.insert(other, w.subject);
-                }
-            }
-            render_relations(&group_relations(id, &rels, &subjects))
+            let mut ids: HashSet<i64> = rels
+                .iter()
+                .map(|r| if r.from_id == id { r.to_id } else { r.from_id })
+                .collect();
+            ids.extend(wp.parent_id);
+            let ids: Vec<i64> = ids.into_iter().collect();
+            let subjects: HashMap<i64, String> = match wp_repo.find_subjects(&ids).await {
+                Ok(rows) => rows.into_iter().collect(),
+                Err(e) => return internal_error(e),
+            };
+            let children = match wp_repo.find_child_subjects(id).await {
+                Ok(c) => c,
+                Err(e) => return internal_error(e),
+            };
+            let parent = wp
+                .parent_id
+                .and_then(|p| subjects.get(&p).map(|s| (p, s.clone())));
+            render_relations(&group_relations(id, &rels, &subjects, parent, &children))
         }
         Tab::Overview => String::new(),
     };
@@ -752,6 +867,7 @@ mod tests {
             ignore_non_working_days: false,
             derived_remaining_hours: None,
             derived_done_ratio: None,
+            remaining_hours: None,
         }
     }
 
@@ -788,14 +904,8 @@ mod tests {
         n.status.insert(2, "In progress".into());
         n.user.insert(7, "Ada Lovelace".into());
         n.user.insert(8, "Grace Hopper".into());
+        n.parent.insert(40, "Epic <one>".into());
         n
-    }
-
-    fn authors() -> HashMap<i64, String> {
-        HashMap::from([
-            (7, "Ada Lovelace".to_string()),
-            (8, "Grace Hopper".to_string()),
-        ])
     }
 
     #[test]
@@ -811,15 +921,7 @@ mod tests {
                 html.contains(&format!("<a href=\"{current}\" aria-current=\"page\">")),
                 "{html}"
             );
-            for href in [
-                "/work_packages/5\"",
-                "/work_packages/5/activity\"",
-                "/work_packages/5/relations\"",
-            ] {
-                assert!(html.contains(&format!("href=\"{href}")), "{html}");
-            }
         }
-        // Order: Overview, Activity, Relations.
         let html = tab_bar(5, Tab::Overview);
         let (o, a, r) = (
             html.find(">Overview<").unwrap(),
@@ -845,13 +947,13 @@ mod tests {
             journal(1, 7, None, v1),
             journal(2, 7, None, v2),
         ];
-        let entries = build_entries(&journals, &authors(), &names());
+        let entries = build_entries(None, &journals, &names());
         assert_eq!(
             entries.iter().map(|e| e.version).collect::<Vec<_>>(),
             [1, 2, 3]
         );
         assert!(entries[0].created && entries[0].changes.is_empty());
-        let html = render_activity(&entries);
+        let html = render_activity(&entries, None);
         assert!(
             html.contains("<strong>Status</strong> changed from <i>New</i> to <i>In progress</i>"),
             "{html}"
@@ -871,7 +973,6 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("<strong>Description</strong> set"), "{html}");
-        // Each sentence belongs to its own version, not the neighbour's.
         let v2_at = html.find("data-version=\"2\"").unwrap();
         let v3_at = html.find("data-version=\"3\"").unwrap();
         assert!(html.find("In progress").unwrap() > v2_at, "{html}");
@@ -882,24 +983,30 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("id=\"activity-2\""), "{html}");
-        // Notes are text, escaped.
         assert!(html.contains("Looks &lt;b&gt;good&lt;/b&gt;"), "{html}");
         assert!(!html.contains("<b>good"), "{html}");
         assert!(html.contains("created this work package"), "{html}");
+        assert!(!html.contains("class=\"cut\""), "{html}");
     }
 
     #[test]
-    fn activity_covers_unset_removed_and_unmodelled_fields() {
+    fn activity_formats_hours_dates_scheduling_and_working_days() {
         let mut a = data("S");
         a.start_date = NaiveDate::from_ymd_opt(2026, 11, 1);
         a.estimated_hours = Some(3.5);
+        a.derived_estimated_hours = Some(1.0);
+        a.derived_remaining_hours = Some(2.0);
+        a.remaining_hours = Some(1.5);
         a.derived_done_ratio = Some(10);
         let mut b = data("S");
         b.start_date = None;
         b.estimated_hours = Some(4.0);
+        b.derived_estimated_hours = Some(2.5);
+        b.derived_remaining_hours = Some(0.5);
+        b.remaining_hours = Some(1.0);
         b.derived_done_ratio = Some(20);
         b.ignore_non_working_days = true;
-        b.priority_id = 9;
+        b.schedule_manually = Some(true);
         let s = change_sentences(&a, &b, &names()).join("|");
         assert!(
             s.contains("<strong>Start date</strong> deleted (<strike><i>2026-11-01</i></strike>)"),
@@ -910,17 +1017,84 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains("<strong>Total % complete</strong> changed"),
+            s.contains("<strong>Total work</strong> changed from <i>1h</i> to <i>2.5h</i>"),
             "{s}"
         );
         assert!(
-            s.contains("<strong>Ignore non working days</strong> changed"),
+            s.contains("<strong>Remaining work</strong> changed from <i>1.5h</i> to <i>1h</i>"),
             "{s}"
         );
-        // An id without a name is shown as its number, not invented.
-        assert!(s.contains("to <i>#9</i>"), "{s}");
-        // Equal data gives no sentence.
+        assert!(
+            s.contains(
+                "<strong>Total remaining work</strong> changed from <i>2h</i> to <i>0.5h</i>"
+            ),
+            "{s}"
+        );
+        assert!(
+            s.contains("<strong>Total % complete</strong> changed from <i>10%</i> to <i>20%</i>"),
+            "{s}"
+        );
+        assert!(
+            s.contains("<strong>Scheduling mode</strong> set to Manual"),
+            "{s}"
+        );
+        assert!(
+            s.contains("<strong>Working days</strong> set to <i>include non-working days</i>"),
+            "{s}"
+        );
         assert!(change_sentences(&a, &a, &names()).is_empty());
+        // And back: automatic, working days only.
+        let back = change_sentences(&b, &a, &names()).join("|");
+        assert!(
+            back.contains("<strong>Scheduling mode</strong> set to Automatic"),
+            "{back}"
+        );
+        assert!(
+            back.contains("<strong>Working days</strong> set to <i>working days only</i>"),
+            "{back}"
+        );
+    }
+
+    #[test]
+    fn a_missing_record_reads_as_blank_not_as_its_id() {
+        // Known -> unknown: "deleted (old)". Unknown -> known: "set to".
+        // Unknown -> unknown: "deleted" with no detail.
+        let mut a = data("S");
+        a.assigned_to_id = Some(7);
+        a.responsible_id = Some(98);
+        a.category_id = Some(55);
+        let mut b = data("S");
+        b.assigned_to_id = Some(99);
+        b.responsible_id = Some(8);
+        b.category_id = Some(56);
+        let s = change_sentences(&a, &b, &names()).join("|");
+        assert!(
+            s.contains("<strong>Assignee</strong> deleted (<strike><i>Ada Lovelace</i></strike>)"),
+            "{s}"
+        );
+        assert!(
+            s.contains("<strong>Accountable</strong> set to <i>Grace Hopper</i>"),
+            "{s}"
+        );
+        assert!(
+            s.contains("<strong>Category</strong> deleted|")
+                || s.ends_with("<strong>Category</strong> deleted"),
+            "{s}"
+        );
+        assert!(!s.contains('#'), "no raw ids: {s}");
+        assert!(!s.contains("99") && !s.contains("98"), "{s}");
+    }
+
+    #[test]
+    fn a_parent_change_prints_the_parent_subject() {
+        let a = data("S");
+        let mut b = data("S");
+        b.parent_id = Some(40);
+        let s = change_sentences(&a, &b, &names()).join("|");
+        assert!(
+            s.contains("<strong>Parent</strong> set to <i>Epic &lt;one&gt;</i>"),
+            "{s}"
+        );
     }
 
     #[test]
@@ -933,17 +1107,16 @@ mod tests {
         let mut v3 = v2;
         v3.assigned_to_id = Some(8);
         let entries = build_entries(
+            None,
             &[journal(1, 7, None, v1), internal, journal(3, 7, None, v3)],
-            &authors(),
             &names(),
         );
         assert_eq!(
             entries.iter().map(|e| e.version).collect::<Vec<_>>(),
             [1, 3]
         );
-        let html = render_activity(&entries);
+        let html = render_activity(&entries, None);
         assert!(!html.contains("secret"), "{html}");
-        // v3 diffs against v2 (status already changed there), so no Status line.
         assert!(!html.contains("Status"), "{html}");
         assert!(
             html.contains("Assignee</strong> set to <i>Grace Hopper</i>"),
@@ -952,16 +1125,65 @@ mod tests {
     }
 
     #[test]
-    fn activity_escapes_author_and_empty_state() {
+    fn a_journal_with_only_untracked_changes_and_no_notes_is_skipped() {
+        let v1 = data("S");
+        let mut v2 = v1.clone();
+        v2.id = 2; // a new data row, no tracked field changed
+        let mut v3 = v2.clone();
+        v3.status_id = 2;
         let entries = build_entries(
-            &[journal(1, 5, None, data("S"))],
-            &HashMap::from([(5, "<script>x</script>".to_string())]),
+            None,
+            &[
+                journal(1, 7, None, v1),
+                journal(2, 7, None, v2),
+                journal(3, 7, Some("note only"), v3.clone()),
+                journal(4, 7, None, v3),
+            ],
             &names(),
         );
-        let html = render_activity(&entries);
+        // v2 and v4 changed nothing tracked and have no notes: left out.
+        assert_eq!(
+            entries.iter().map(|e| e.version).collect::<Vec<_>>(),
+            [1, 3]
+        );
+    }
+
+    #[test]
+    fn the_oldest_shown_entry_diffs_against_its_base_or_shows_no_details() {
+        let mut base = data("S");
+        base.status_id = 1;
+        let mut v5 = base.clone();
+        v5.status_id = 2;
+        let with_base = build_entries(Some(&base), &[journal(5, 7, None, v5.clone())], &names());
+        assert_eq!(with_base.len(), 1);
+        assert_eq!(with_base[0].changes.len(), 1, "{with_base:?}");
+        // Without a base there is no honest diff: no details, and (no notes) no entry.
+        assert!(build_entries(None, &[journal(5, 7, None, v5.clone())], &names()).is_empty());
+        // With a note the entry stays but carries no invented details.
+        let noted = build_entries(None, &[journal(5, 7, Some("hi"), v5)], &names());
+        assert_eq!(noted.len(), 1);
+        assert!(noted[0].changes.is_empty());
+    }
+
+    #[test]
+    fn a_cut_list_says_how_many_of_how_many() {
+        let html = render_activity(&[], Some((1000, 1500)));
+        assert!(
+            html.contains("Showing the newest 1000 of 1500 changes"),
+            "{html}"
+        );
+        assert!(!render_activity(&[], None).contains("Showing the newest"));
+    }
+
+    #[test]
+    fn activity_escapes_author_and_empty_state() {
+        let mut n = names();
+        n.user.insert(5, "<script>x</script>".to_string());
+        let entries = build_entries(None, &[journal(1, 5, None, data("S"))], &n);
+        let html = render_activity(&entries, None);
         assert!(!html.contains("<script>"), "{html}");
         assert!(html.contains("&lt;script&gt;"), "{html}");
-        assert!(render_activity(&[]).contains("No activity to display"));
+        assert!(render_activity(&[], None).contains("No activity to display"));
     }
 
     fn rel(id: i64, from: i64, to: i64, t: &str) -> RelationRow {
@@ -983,37 +1205,162 @@ mod tests {
             (3, "Three <i>".to_string()),
             (4, "Four".to_string()),
             (5, "Five".to_string()),
+            (6, "Six".to_string()),
         ])
     }
 
+    fn labels(groups: &[RelationGroup]) -> Vec<&str> {
+        groups.iter().map(|g| g.label.as_str()).collect()
+    }
+
     #[test]
-    fn relations_are_labelled_from_both_directions_and_ordered() {
-        // Viewed WP is 1. Rows: 1 blocks 2 (from side), 3 blocks 1 (to side),
-        // 1 relates 4, 5 follows 1 (to side: 1 precedes 5).
-        let mut lagged = rel(4, 5, 1, "follows");
-        lagged.lag = Some(3);
+    fn relations_are_labelled_from_both_directions() {
+        // Viewed WP is 1. 1 blocks 2 (from side), 3 blocks 1 (to side).
         let groups = group_relations(
             1,
-            &[
-                rel(1, 1, 2, "blocks"),
-                rel(2, 3, 1, "blocks"),
-                rel(3, 1, 4, "relates"),
-                lagged,
-            ],
+            &[rel(1, 1, 2, "blocks"), rel(2, 3, 1, "blocks")],
             &subjects(),
+            None,
+            &[],
         );
-        let labels: Vec<_> = groups.iter().map(|g| g.label.as_str()).collect();
-        // OpenProject order: relates 1, blocks 4, blocked 5, precedes 6.
-        assert_eq!(labels, ["related to", "blocks", "blocked by", "precedes"]);
+        assert_eq!(labels(&groups), ["Blocks", "Blocked by"]);
         let html = render_relations(&groups);
-        assert!(html.contains("<h3 class=\"relation-type\">blocked by</h3><ul><li><a href=\"/work_packages/3\">#3 Three &lt;i&gt;</a>"), "{html}");
+        assert!(html.contains("<h3 class=\"relation-type\">Blocked by</h3><ul><li><a href=\"/work_packages/3\">#3 Three &lt;i&gt;</a>"), "{html}");
         assert!(
             html.contains("<a href=\"/work_packages/2\">#2 Two</a>"),
             "{html}"
         );
-        assert!(html.contains("(lag 3 days)"), "{html}");
         assert!(!html.contains("Three <i>"), "{html}");
         assert!(render_relations(&[]).contains("No relations"));
+    }
+
+    #[test]
+    fn groups_follow_ordered_types_with_follows_before_precedes() {
+        // ORDERED_TYPES: relates, follows, precedes, duplicates, duplicated,
+        // blocks, blocked, includes, partof, requires, required, parent, child.
+        // 1 precedes 4 (precedes), 5 precedes 1 (reads "follows"), 1 relates 2,
+        // 1 blocks 3, 6 requires 1 (reads "required").
+        let groups = group_relations(
+            1,
+            &[
+                rel(1, 1, 4, "precedes"),
+                rel(2, 5, 1, "precedes"),
+                rel(3, 1, 3, "blocks"),
+                rel(4, 1, 2, "relates"),
+                rel(5, 6, 1, "requires"),
+            ],
+            &subjects(),
+            Some((40, "Epic".into())),
+            &[(60, "Kid".into())],
+        );
+        assert_eq!(
+            labels(&groups),
+            [
+                "Related to",
+                "Predecessors (before)",
+                "Successors (after)",
+                "Blocks",
+                "Required by",
+                "Parent",
+                "Children"
+            ]
+        );
+    }
+
+    #[test]
+    fn group_titles_are_the_plural_labels_upcased() {
+        let titles: Vec<&str> = RELATION_TYPES.iter().map(|(_, t)| *t).collect();
+        assert_eq!(
+            titles,
+            [
+                "Related to",
+                "Predecessors (before)",
+                "Successors (after)",
+                "Duplicates",
+                "Duplicated by",
+                "Blocks",
+                "Blocked by",
+                "Includes",
+                "Part of",
+                "Requires",
+                "Required by"
+            ]
+        );
+        let types: Vec<&str> = RELATION_TYPES.iter().map(|(t, _)| *t).collect();
+        assert_eq!(
+            types,
+            [
+                "relates",
+                "follows",
+                "precedes",
+                "duplicates",
+                "duplicated",
+                "blocks",
+                "blocked",
+                "includes",
+                "partof",
+                "requires",
+                "required"
+            ]
+        );
+    }
+
+    #[test]
+    fn items_inside_a_group_are_ordered_by_relation_id() {
+        let groups = group_relations(
+            1,
+            &[
+                rel(9, 1, 2, "relates"),
+                rel(2, 1, 4, "relates"),
+                rel(5, 3, 1, "relates"),
+            ],
+            &subjects(),
+            None,
+            &[],
+        );
+        let ids: Vec<i64> = groups[0].items.iter().map(|i| i.other_id).collect();
+        assert_eq!(ids, [4, 3, 2], "relation ids 2, 5, 9");
+    }
+
+    #[test]
+    fn lag_shows_for_follows_and_precedes_only() {
+        let mut follows = rel(1, 1, 2, "follows");
+        follows.lag = Some(3);
+        let mut precedes = rel(2, 1, 3, "precedes");
+        precedes.lag = Some(1);
+        let mut relates = rel(3, 1, 4, "relates");
+        relates.lag = Some(5);
+        let mut zero = rel(4, 5, 1, "follows");
+        zero.lag = Some(0);
+        let html = render_relations(&group_relations(
+            1,
+            &[follows, precedes, relates, zero],
+            &subjects(),
+            None,
+            &[],
+        ));
+        assert!(html.contains("Lag: 3 days"), "{html}");
+        assert!(html.contains("Lag: 1 day<"), "{html}");
+        assert_eq!(html.matches("Lag:").count(), 2, "{html}");
+        assert!(!html.contains("Lag: 5"), "{html}");
+        assert!(!html.contains("Lag: 0"), "{html}");
+    }
+
+    #[test]
+    fn hierarchy_groups_list_parent_and_sorted_children() {
+        let html = render_relations(&group_relations(
+            1,
+            &[],
+            &subjects(),
+            Some((40, "Epic <x>".into())),
+            &[(62, "B".into()), (61, "A".into())],
+        ));
+        assert!(html.contains("<h3 class=\"relation-type\">Parent</h3><ul><li><a href=\"/work_packages/40\">#40 Epic &lt;x&gt;</a>"), "{html}");
+        assert!(
+            html.find("#61 A").unwrap() < html.find("#62 B").unwrap(),
+            "{html}"
+        );
+        assert!(html.contains(">Children<"), "{html}");
     }
 
     #[test]
@@ -1026,6 +1373,8 @@ mod tests {
                 rel(3, 1, 1, "relates"),
             ],
             &subjects(),
+            None,
+            &[],
         );
         assert!(groups.is_empty(), "{groups:?}");
     }
