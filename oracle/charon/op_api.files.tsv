@@ -20,7 +20,7 @@ crates/op-api/src/handlers/types.rs	5c7a567092cd201f
 crates/op-api/src/handlers/users.rs	3a5b83a43bd120c6
 crates/op-api/src/handlers/versions.rs	b091181e4927b635
 crates/op-api/src/handlers/watchers.rs	159fc0e5b4e4f7a3
-crates/op-api/src/handlers/work_packages.rs	b149ef9b0c8e388f
+crates/op-api/src/handlers/work_packages.rs	55f72845dd6d0e93
 crates/op-api/src/lib.rs	633130cca0e5543e
 crates/op-api/src/representers/hal.rs	cea3c40fe094dd87
 crates/op-api/src/representers/mod.rs	e23e2329752bb05e
