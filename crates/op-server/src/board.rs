@@ -1674,13 +1674,27 @@ pub async fn work_package_new_form(
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
-    let projects = match ProjectRepository::new(pool.clone())
-        .find_active(op_db::repository::Pagination::new(500, 0))
-        .await
-    {
-        Ok(p) => p.items,
-        Err(e) => return internal_error(e),
-    };
+    // Every active project, page by page: a select that stopped at one page would hide the rest.
+    let repo = ProjectRepository::new(pool.clone());
+    let mut projects = Vec::new();
+    loop {
+        const PAGE: i64 = 500;
+        let page = match repo
+            .find_active(op_db::repository::Pagination::new(
+                PAGE,
+                projects.len() as i64,
+            ))
+            .await
+        {
+            Ok(p) => p,
+            Err(e) => return internal_error(e),
+        };
+        let got = page.items.len();
+        projects.extend(page.items);
+        if got < PAGE as usize || projects.len() as i64 >= page.total {
+            break;
+        }
+    }
     new_form_core(&PgWpStore { pool }, &ctx, &query, &projects).await
 }
 
