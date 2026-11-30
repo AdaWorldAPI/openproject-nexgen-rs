@@ -36,6 +36,7 @@ mod board;
 mod brand;
 mod desk_pages;
 mod health;
+mod i18n;
 mod layout;
 mod metrics;
 mod nav;
