@@ -1,0 +1,44 @@
+diff -ru '--exclude=Cargo.lock' sqlx-postgres-0.7.4/src/connection/executor.rs sqlx-postgres-0.7.4/src/connection/executor.rs
+--- sqlx-postgres-0.7.4/src/connection/executor.rs	1973-11-29 21:33:09.000000000 +0000
++++ sqlx-postgres-0.7.4/src/connection/executor.rs	2026-11-23 01:49:20.620152131 +0000
+@@ -65,7 +65,7 @@
+     // indicates that the SQL query string is now successfully parsed and has semantic validity
+     let _ = conn
+         .stream
+-        .recv_expect(MessageFormat::ParseComplete)
++        .recv_expect::<()>(MessageFormat::ParseComplete)
+         .await?;
+ 
+     let metadata = if let Some(metadata) = metadata {
+diff -ru '--exclude=Cargo.lock' sqlx-postgres-0.7.4/src/copy.rs sqlx-postgres-0.7.4/src/copy.rs
+--- sqlx-postgres-0.7.4/src/copy.rs	1973-11-29 21:33:09.000000000 +0000
++++ sqlx-postgres-0.7.4/src/copy.rs	2026-11-23 01:49:33.222514457 +0000
+@@ -277,7 +277,7 @@
+                     Some(Cow::Borrowed("57014")) => {
+                         // postgres abort received error code
+                         conn.stream
+-                            .recv_expect(MessageFormat::ReadyForQuery)
++                            .recv_expect::<()>(MessageFormat::ReadyForQuery)
+                             .await?;
+                         Ok(())
+                     }
+@@ -311,7 +311,7 @@
+         };
+ 
+         conn.stream
+-            .recv_expect(MessageFormat::ReadyForQuery)
++            .recv_expect::<()>(MessageFormat::ReadyForQuery)
+             .await?;
+ 
+         Ok(cc.rows_affected())
+@@ -347,8 +347,8 @@
+                 MessageFormat::CopyData => r#yield!(msg.decode::<CopyData<Bytes>>()?.0),
+                 MessageFormat::CopyDone => {
+                     let _ = msg.decode::<CopyDone>()?;
+-                    conn.stream.recv_expect(MessageFormat::CommandComplete).await?;
+-                    conn.stream.recv_expect(MessageFormat::ReadyForQuery).await?;
++                    conn.stream.recv_expect::<()>(MessageFormat::CommandComplete).await?;
++                    conn.stream.recv_expect::<()>(MessageFormat::ReadyForQuery).await?;
+                     return Ok(())
+                 },
+                 _ => return Err(err_protocol!("unexpected message format during copy out: {:?}", msg.format))

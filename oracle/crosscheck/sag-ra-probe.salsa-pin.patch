@@ -1,0 +1,16 @@
+--- a/crates/sag-ra-probe/Cargo.toml	2026-11-30 02:00:28.376327099 +0000
++++ b/crates/sag-ra-probe/Cargo.toml	2026-11-30 01:46:40.064277862 +0000
+@@ -34,3 +34,13 @@
+ 
+ [profile.release]
+ debug = 0
++
++# crosscheck pin (2026-11-30): a fresh resolution picks salsa 0.28.7, whose
++# `#[salsa::tracked(cycle_initial)]` passes 4 arguments; ra_ap_hir_ty 0.0.358
++# was written against 0.28.5 (3 arguments) and fails to compile (E0061).
++[dependencies.salsa]
++version = "=0.28.5"
++[dependencies.salsa-macros]
++version = "=0.28.5"
++[dependencies.salsa-macro-rules]
++version = "=0.28.5"
