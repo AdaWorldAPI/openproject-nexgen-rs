@@ -21,9 +21,10 @@ BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_MutationStore_for
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_MutationStore_for_PgMutationStore::project_active
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_MutationStore_for_PgMutationStore::principal
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_MutationStore_for_PgMutationStore::update_unit_of_work
-BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_DeleteStore_for_PgMutationStore::delete_wp
+BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_DeleteStore_for_PgMutationStore::delete_unit_of_work
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgMutationStore::author_id
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgMutationStore::first_enabled_type
+BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgMutationStore::type_enabled
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgMutationStore::default_status
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgMutationStore::default_priority
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgMutationStore::status_is_closed
@@ -31,6 +32,7 @@ BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgMutationStore::insert_wp
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgMutationStore::create_unit_of_work
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgMutationStore}::create_then
+BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgMutationStore}::delete_then
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgMutationStore}::update_then
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgCreateScope}::begin
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgCreateScope}::commit
@@ -43,6 +45,7 @@ BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgCreateScope}::has_s
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgCreateScope}::add_creator_as_watcher
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgCreateScope}::write_creation_journal
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgCreateScope}::update_in
+BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgCreateScope}::delete_in
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgCreateScope}::lock_work_package
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgCreateScope}::acting_user_id
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::{PgCreateScope}::update_row
@@ -53,8 +56,10 @@ BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_MutationStore_for
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_MutationStore_for_PgCreateScope::project_active
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_MutationStore_for_PgCreateScope::principal
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_MutationStore_for_PgCreateScope::update_unit_of_work
+BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_DeleteStore_for_PgCreateScope::delete_unit_of_work
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgCreateScope::author_id
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgCreateScope::first_enabled_type
+BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgCreateScope::type_enabled
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgCreateScope::default_status
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgCreateScope::default_priority
 BODY_NOT_STRUCTURED	op_services::work_packages::mutation::impl_CreationStore_for_PgCreateScope::status_is_closed

@@ -2111,8 +2111,10 @@ async fn delete_core<S: DeleteStore>(
 ) -> Response {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
     // The anonymous caller never deletes, demo posture or not (decision 0001 §2): a deletion
-    // the history cannot attribute is not applied. The JSON API refuses it the same way
-    // (`verified_caller`) before reaching the boundary.
+    // the history cannot attribute is not applied. The refusal now also lives in
+    // `mutation::authorize_delete`; it is kept here too (defence in depth) so the page answers
+    // with the sign-in message. The JSON API refuses it the same way (`verified_caller`) before
+    // reaching the boundary.
     if matches!(caller, mutation::Caller::Anonymous { .. }) {
         return forbidden(SIGN_IN_TO_EDIT);
     }
@@ -5131,7 +5133,11 @@ mod write_path_tests {
     // The create and delete seams, on the same fake: `PageStore<Fake>` answers the
     // authorization reads from `WpStore`, and records what it is asked to write.
     impl DeleteStore for PageStore<'_, Fake> {
-        async fn delete_wp(&self, id: i64) -> Result<(), mutation::StoreFailure> {
+        async fn delete_unit_of_work(
+            &self,
+            _caller: &Caller,
+            id: i64,
+        ) -> Result<(), MutationError> {
             self.0.deletes.lock().unwrap().push(id);
             Ok(())
         }
@@ -5140,6 +5146,13 @@ mod write_path_tests {
     impl CreationStore for PageStore<'_, Fake> {
         async fn author_id(&self, caller: &Caller) -> Result<Option<i64>, mutation::StoreFailure> {
             Ok(matches!(caller, Caller::Actor { .. }).then_some(1))
+        }
+        async fn type_enabled(
+            &self,
+            _project_id: i64,
+            _type_id: i64,
+        ) -> Result<bool, mutation::StoreFailure> {
+            Ok(true)
         }
         async fn first_enabled_type(
             &self,

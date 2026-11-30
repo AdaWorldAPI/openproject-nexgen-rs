@@ -41,9 +41,9 @@ The same holds for deleting (added 2026-11-30, when the pages gained a delete bu
 anonymous caller may not delete, demo posture or not. OpenProject records the deletion as the
 `AnonymousUser`'s act; here no one could be named, so a deletion would leave no trace of who made
 it. The JSON API refuses every anonymous mutation in `verified_caller`; the pages refuse an
-anonymous delete in their own handlers the same way. It belongs in `mutation::authorize_delete`
-next to the one in `authorize_edit`; it moves there with the port of `WorkPackages::DeleteService`,
-which re-extracts the Charon store that hashes `op-services` anyway.
+anonymous delete in their own handlers the same way. The refusal is now in
+`mutation::authorize_delete`, next to the one in `authorize_edit`, and is made before any lookup;
+the pages keep their own check as well (defence in depth, and their sign-in message).
 
 **Revisit when** `users.type` (and the `AnonymousUser`, `SystemUser` and `DeletedUser` rows) is
 ported: then journal anonymous edits as OpenProject does and drop this refusal.

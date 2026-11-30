@@ -477,7 +477,7 @@ mod tests {
     }
 
     impl DeleteStore for Fake {
-        async fn delete_wp(&self, id: Id) -> Result<(), StoreFailure> {
+        async fn delete_unit_of_work(&self, _caller: &Caller, id: Id) -> Result<(), MutationError> {
             self.deletes.lock().unwrap().push(id);
             Ok(())
         }
@@ -486,6 +486,9 @@ mod tests {
     impl CreationStore for Fake {
         async fn author_id(&self, _caller: &Caller) -> Result<Option<Id>, StoreFailure> {
             Ok(Some(77))
+        }
+        async fn type_enabled(&self, _project_id: Id, _type_id: Id) -> Result<bool, StoreFailure> {
+            Ok(true)
         }
         async fn first_enabled_type(&self, _project_id: Id) -> Result<Option<Id>, StoreFailure> {
             Ok(Some(42))

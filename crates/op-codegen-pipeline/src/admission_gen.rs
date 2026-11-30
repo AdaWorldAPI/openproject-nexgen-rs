@@ -336,10 +336,15 @@ pub fn generate(src: &Path) -> String {
         "pub static ALIASES: &[(&str, &str)] = &[{}];\n",
         alias.join(", ")
     );
+    // Validators something on the create path evaluates: `user_allowed_to_add` (the add
+    // permission, in `admit_create`) and `validate_enabled_type` (`base_contract.rb:282-287`,
+    // in `op_services::work_packages::mutation::create_in` only, not in the service). Every
+    // other contract validator is listed as not evaluated.
+    const EVALUATED_BY_MUTATION: &[&str] = &["user_allowed_to_add", "validate_enabled_type"];
     let validators: Vec<String> = m
         .validators
         .iter()
-        .filter(|v| **v != "user_allowed_to_add")
+        .filter(|v| !EVALUATED_BY_MUTATION.contains(&v.as_str()))
         .cloned()
         .collect();
     let _ = writeln!(

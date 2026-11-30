@@ -165,7 +165,7 @@ async fn executed_db_work_package_journey() {
 
     match outcome {
         Ok(tally) => eprintln!(
-            "EXECUTED_DB: journey steps {}/14, rows asserted {}, transactional create: YES (step 7), creation journal: YES (steps 2, 7), update journal: YES (steps 4, 8, 9: no-op, aggregated, new version, closed predecessor, rollback), ancestor totals: YES (step 10: derived hours and done ratio up a 3-level chain, excluded status, caused journals, aggregation, rollback), ancestor totals on update: YES (step 11: estimate and status edits, the edited parent's own totals aggregated into its journal, a move recomputing the former and the new chains, no write for a subject edit, rollback), switch to automatic mode and ignore_non_working_days: YES (step 12: only a direct manual parent with one child and no scheduling relation switches, the scheduling relations of automatic ancestors count and a manual ancestor cuts them off, the former parent is not switched, ignore_non_working_days follows the children except for manual ancestors, the former chain is recomputed), rescheduling: YES (step 13: the duration a create and an edit write in working or calendar days and kept by a moved successor, a successor with a lag moved across a weekend and back with an aggregated related-change journal, a manual successor and a manual parent untouched, calendar days for ignore_non_working_days, a non-working day shifting the result, a parent spanning its children, a create under an automatic parent, the former parent recomputed on a move, rollback, a stale rescheduled row a conflict), dates before the save: YES (step 14: a new work package defaults its dates from the parent unless given, an edited automatic successor snaps to its predecessor's soonest start within the UPDATE with one save and one journal, a due date given by the edit stays, a manual one stays put, an edited automatic parent takes its children's span before the save, a work package moved under a parent with a predecessor takes the parent's soonest start)",
+            "EXECUTED_DB: journey steps {}/15, rows asserted {}, transactional create: YES (step 7), creation journal: YES (steps 2, 7), update journal: YES (steps 4, 8, 9: no-op, aggregated, new version, closed predecessor, rollback), ancestor totals: YES (step 10: derived hours and done ratio up a 3-level chain, excluded status, caused journals, aggregation, rollback), ancestor totals on update: YES (step 11: estimate and status edits, the edited parent's own totals aggregated into its journal, a move recomputing the former and the new chains, no write for a subject edit, rollback), switch to automatic mode and ignore_non_working_days: YES (step 12: only a direct manual parent with one child and no scheduling relation switches, the scheduling relations of automatic ancestors count and a manual ancestor cuts them off, the former parent is not switched, ignore_non_working_days follows the children except for manual ancestors, the former chain is recomputed), rescheduling: YES (step 13: the duration a create and an edit write in working or calendar days and kept by a moved successor, a successor with a lag moved across a weekend and back with an aggregated related-change journal, a manual successor and a manual parent untouched, calendar days for ignore_non_working_days, a non-working day shifting the result, a parent spanning its children, a create under an automatic parent, the former parent recomputed on a move, rollback, a stale rescheduled row a conflict), dates before the save: YES (step 14: a new work package defaults its dates from the parent unless given, an edited automatic successor snaps to its predecessor's soonest start within the UPDATE with one save and one journal, a due date given by the edit stays, a manual one stays put, an edited automatic parent takes its children's span before the save, a work package moved under a parent with a predecessor takes the parent's soonest start), delete as one unit of work: YES (step 15: a failure after the DELETE rolls the row and its journals back, the control commits)",
             tally.steps, tally.rows
         ),
         Err(panic) => std::panic::resume_unwind(panic),
@@ -2848,6 +2848,9 @@ async fn journey(db_url: String) -> Tally {
     // ── 14. the dates an edit and a create take before the save ──────
     Box::pin(dates_step(&pool, &verify, &mut t)).await;
 
+    // ── 15. a delete is one unit of work ─────────────────────────────
+    Box::pin(delete_step(&pool, &verify, &mut t)).await;
+
     eprintln!("EXECUTED_DB: {}", capture::conclude());
     verify.close().await;
     db.close().await;
@@ -3964,6 +3967,63 @@ async fn dates_step(pool: &PgPool, verify: &PgPool, t: &mut Tally) {
     t.steps += 1;
 }
 
+/// Step 15 of the journey (see the call).
+async fn delete_step(pool: &PgPool, verify: &PgPool, t: &mut Tally) {
+    let (pool, verify) = (pool.clone(), verify.clone());
+    let caller_a = Caller::Actor {
+        login: LOGIN_A.into(),
+    };
+
+    // ── 15. a delete is one unit of work ─────────────────────────────
+    // `WorkPackages::DeleteService` runs in one transaction (`BaseServices::Delete`, wrapped by
+    // `BaseServices::BaseCallable#call` in `ActiveRecord::Base.transaction`): a failure after the
+    // DELETE (`delete_then`'s hook) rolls the row back, byte-identical; the control commits and
+    // the row is gone. A gains `delete_work_packages` here, so no earlier step sees it.
+    sqlx::query(&format!(
+        "INSERT INTO role_permissions (role_id, permission) VALUES ({ROLE_A}, 'delete_work_packages')"
+    ))
+    .execute(&pool)
+    .await
+    .expect("grant delete");
+    let store = pg_store(&pool);
+    let d = create_plain(&store, &caller_a, "D to delete", None)
+        .await
+        .expect("D is created");
+    let frozen = (row_json(&verify, d).await, journal_state(&verify, d).await);
+    assert!(frozen.0.is_some(), "D is committed");
+    let failed = store
+        .rec_delete_then(&caller_a, d, Some("SELECT 1 / 0"))
+        .await;
+    assert!(matches!(failed, Err(MutationError::Store(_))), "{failed:?}");
+    assert_eq!(
+        (row_json(&verify, d).await, journal_state(&verify, d).await),
+        frozen,
+        "a failure after the DELETE leaves D and its journals untouched"
+    );
+    t.rows += 2;
+    store
+        .rec_delete_then(&caller_a, d, Some("SELECT 1"))
+        .await
+        .expect("the control commits");
+    assert_eq!(row_json(&verify, d).await, None, "the control deleted D");
+    // Not yet ported (delete slice 2): Ruby destroys the journals (`acts_as_journalized`) and
+    // the watchers (`acts_as_watchable`) with the work package. Here they stay behind; this
+    // pins it so the cascade port has to change it.
+    assert_eq!(
+        journals(&verify, d).await.len(),
+        1,
+        "D's journal is left behind"
+    );
+    assert_eq!(
+        watcher_users(&verify, d).await.len(),
+        1,
+        "D's watcher is left behind"
+    );
+    t.rows += 3;
+    capture::end_step(&verify, 15, "a delete is one unit of work").await;
+    t.steps += 1;
+}
+
 /// Create a work package of project 5 under `parent` with the given hours (and status) through the
 /// boundary.
 async fn create_hours<S: CreationStore>(
@@ -4170,6 +4230,13 @@ impl CreationStore for FailAfterInsert {
             pool: self.pool.clone(),
         }
         .author_id(caller)
+        .await
+    }
+    async fn type_enabled(&self, project_id: i64, type_id: i64) -> Result<bool, StoreFailure> {
+        PgMutationStore {
+            pool: self.pool.clone(),
+        }
+        .type_enabled(project_id, type_id)
         .await
     }
     async fn first_enabled_type(&self, project_id: i64) -> Result<Option<i64>, StoreFailure> {
