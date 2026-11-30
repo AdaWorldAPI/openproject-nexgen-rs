@@ -80,13 +80,11 @@ pub mod crosswalk;
 /// (copied 1:1 from zammad-rs; see the module doc for the copy provenance).
 pub mod class_proposer;
 
-/// The ruff revision every ruff dependency in this workspace is pinned to
-/// (`rev = ...` in this crate's and `ruff_openproject`'s manifests). The
-/// parity gates measure against it, so an unreviewed change on ruff `main`
-/// cannot move their baseline; bump it in a PR that re-runs the gates.
-/// `ruff_rev_matches_every_manifest` fails if a manifest drifts from it.
-pub const RUFF_REV: &str = "180cf4ffd8a593557d29fe4217b9be1d115adcaf";
-/// lance-graph still floats on a branch; no repository tracks a `Cargo.lock`.
+/// ruff floats on `main` like every internal repo; no repository tracks a
+/// `Cargo.lock`, so the revision is whatever the build resolved.
+/// `every_ruff_dependency_floats_on_main` fails if a manifest pins it.
+pub const RUFF_REV: &str = "floating: branch main (resolved at build time)";
+/// lance-graph floats on a branch; no repository tracks a `Cargo.lock`.
 pub const LANCE_GRAPH_REV: &str = "floating: branch main (resolved at build time)";
 
 /// Klickweg harvest bridge: run the Rails `navigates_to` harvest (ruff #62)
@@ -253,16 +251,20 @@ pub fn render_surreal_from_ruff(triples: &[RuffTriple]) -> (OpSurrealConst, Stri
 
 #[cfg(test)]
 mod tests {
-    /// Every ruff dependency is pinned to [`crate::RUFF_REV`], and none floats on
-    /// a branch.
+    /// Every ruff dependency floats on `main` (the source OGAR's crates name),
+    /// none is pinned by `rev`, and no workspace `[patch]` redirects ruff.
     #[test]
-    fn ruff_rev_matches_every_manifest() {
+    fn every_ruff_dependency_floats_on_main() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root =
+            std::fs::read_to_string(dir.join("../../Cargo.toml")).expect("manifest is readable");
+        assert!(
+            !root.contains("AdaWorldAPI/ruff"),
+            "the workspace manifest must not patch or pin ruff"
+        );
         for manifest in [
             dir.join("Cargo.toml"),
             dir.join("../ruff_openproject/Cargo.toml"),
-            // The workspace `[patch]` that folds OGAR's branch dependency onto the pin.
-            dir.join("../../Cargo.toml"),
         ] {
             let text = std::fs::read_to_string(&manifest).expect("manifest is readable");
             let ruff_lines: Vec<&str> = text
@@ -276,8 +278,8 @@ mod tests {
             );
             for line in ruff_lines {
                 assert!(
-                    line.contains(&format!("rev = \"{}\"", crate::RUFF_REV)),
-                    "{}: ruff dependency not pinned to RUFF_REV: {line}",
+                    line.contains("branch = \"main\"") && !line.contains("rev ="),
+                    "{}: ruff dependency does not float on main: {line}",
                     manifest.display()
                 );
             }

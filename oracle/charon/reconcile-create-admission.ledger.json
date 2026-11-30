@@ -130,7 +130,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf; admission_gen",
+            "revision": "ruff floating: branch main (resolved at build time); admission_gen",
             "source_side_parsed": false
           },
           {
@@ -156,7 +156,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "admission_gen::contract_scan_facts (ExtractionGap::ContractDeclScan); ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf",
+            "revision": "admission_gen::contract_scan_facts (ExtractionGap::ContractDeclScan); ruff floating: branch main (resolved at build time)",
             "source_side_parsed": false
           }
         ],
@@ -522,7 +522,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf; admission_gen",
+            "revision": "ruff floating: branch main (resolved at build time); admission_gen",
             "source_side_parsed": false
           },
           {
@@ -548,7 +548,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf",
+            "revision": "ruff floating: branch main (resolved at build time)",
             "source_side_parsed": true
           }
         ],
@@ -626,7 +626,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf; admission_gen",
+            "revision": "ruff floating: branch main (resolved at build time); admission_gen",
             "source_side_parsed": false
           },
           {
@@ -652,7 +652,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf",
+            "revision": "ruff floating: branch main (resolved at build time)",
             "source_side_parsed": true
           }
         ],
@@ -730,7 +730,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf; admission_gen",
+            "revision": "ruff floating: branch main (resolved at build time); admission_gen",
             "source_side_parsed": false
           },
           {
@@ -756,7 +756,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf",
+            "revision": "ruff floating: branch main (resolved at build time)",
             "source_side_parsed": true
           }
         ],
@@ -834,7 +834,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf; admission_gen",
+            "revision": "ruff floating: branch main (resolved at build time); admission_gen",
             "source_side_parsed": false
           },
           {
@@ -860,7 +860,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf",
+            "revision": "ruff floating: branch main (resolved at build time)",
             "source_side_parsed": true
           }
         ],
@@ -938,7 +938,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf; admission_gen",
+            "revision": "ruff floating: branch main (resolved at build time); admission_gen",
             "source_side_parsed": false
           },
           {
@@ -964,7 +964,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf",
+            "revision": "ruff floating: branch main (resolved at build time)",
             "source_side_parsed": true
           }
         ],
@@ -1042,7 +1042,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf; admission_gen",
+            "revision": "ruff floating: branch main (resolved at build time); admission_gen",
             "source_side_parsed": false
           },
           {
@@ -1068,7 +1068,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf",
+            "revision": "ruff floating: branch main (resolved at build time)",
             "source_side_parsed": true
           }
         ],
@@ -1146,7 +1146,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf; admission_gen",
+            "revision": "ruff floating: branch main (resolved at build time); admission_gen",
             "source_side_parsed": false
           },
           {
@@ -1172,7 +1172,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf",
+            "revision": "ruff floating: branch main (resolved at build time)",
             "source_side_parsed": true
           }
         ],
@@ -1250,7 +1250,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf; admission_gen",
+            "revision": "ruff floating: branch main (resolved at build time); admission_gen",
             "source_side_parsed": false
           },
           {
@@ -1276,7 +1276,7 @@
                 "root": "Target"
               }
             ],
-            "revision": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf",
+            "revision": "ruff floating: branch main (resolved at build time)",
             "source_side_parsed": true
           }
         ],
@@ -1316,7 +1316,7 @@
     "charon": "AdaWorldAPI/charon c69e231ea8d71566d4b728e90c12efc432d11b8c",
     "charon_extractor": "AdaWorldAPI/ruff 52eb6c856824ccc7d5bc044d0cdb145a223a7e4e",
     "source_app": "openproject 2725194454c895dfab6ff2685d9688b0cba53068",
-    "source_extractor": "ruff 180cf4ffd8a593557d29fe4217b9be1d115adcaf",
+    "source_extractor": "ruff floating: branch main (resolved at build time)",
     "target": "nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690"
   },
   "scorecard": {
