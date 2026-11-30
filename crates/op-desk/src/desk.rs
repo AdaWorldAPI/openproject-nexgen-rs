@@ -293,6 +293,7 @@ impl Desk {
                     "seq": self.seq,
                     "now": now,
                     "feed": polyfill_feed::feed_json(&commit).unwrap_or(J::Null),
+                    "next_ids": self.next_ids(),
                 }));
             }
             self.unfed.push(commit);
@@ -310,8 +311,23 @@ impl Desk {
         }
     }
 
+    /// The id each slice table's next insert receives.
+    fn next_ids(&self) -> J {
+        J::Object(
+            MODELS
+                .iter()
+                .filter_map(|m| {
+                    Some((m.table.name.to_owned(), json!(self.store.next_id(m.table)?)))
+                })
+                .collect(),
+        )
+    }
+
     /// One record per commit since the last call, oldest first:
-    /// `{"seq": n, "now": <ms>, "feed": <the commit rendered as a feed>}`. A
+    /// `{"seq": n, "now": <ms>, "feed": <the commit rendered as a feed>,
+    /// "next_ids": {<table>: <id>}}`. `next_ids` is the allocator after the
+    /// commit: a row inserted and deleted in one transaction is in no feed but
+    /// still used up its id, so replay reserves it. A
     /// commit the catalog has not taken yet has its record all the same; one
     /// that cannot be rendered has a `null` feed.
     pub fn take_records(&mut self) -> Vec<J> {
@@ -527,6 +543,15 @@ impl Desk {
             self.catalog = self.read_side_from_store()?;
         }
         fed?;
+        // The allocator moves past every id the source handed out, those of rows
+        // that were inserted and deleted within one transaction included.
+        if let Some(ids) = record.get("next_ids").and_then(J::as_object) {
+            for (name, next) in ids {
+                if let (Some(spec), Some(next)) = (table(name), next.as_i64()) {
+                    self.store.reserve_ids(spec, next);
+                }
+            }
+        }
         if let Some(now) = now {
             self.clock_ms = now;
         }
