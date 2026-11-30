@@ -35,6 +35,9 @@ WORKDIR /app
 # workspace compiles from the latest resolution, commit 27f2c1b), so only
 # Cargo.toml is copied. Copying Cargo.lock would fail on a fresh clone.
 COPY Cargo.toml rust-toolchain.toml ./
+# Install the pinned toolchain in its own layer, so a source change does not
+# download it again.
+RUN rustup show active-toolchain || rustup toolchain install
 COPY crates/ crates/
 
 # SQLx is used in *offline* mode (no DB reachable at build time). The query
