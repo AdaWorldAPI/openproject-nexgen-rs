@@ -21,6 +21,10 @@ name = "emit_generated"
 path = "src/bin/emit_generated.rs"
 required-features = ["ogar-emit"]
 
+[[bin]]
+name = "harvest_locale"
+path = "src/bin/harvest_locale.rs"
+
 [features]
 default = []
 # The §5 steps 4-5 consumer path: source -> ruff -> OGAR lift/mint ->
@@ -60,6 +64,8 @@ lance-graph-arm-discovery = { git = "https://github.com/AdaWorldAPI/lance-graph"
 serde                  = { workspace = true }
 serde_json             = { workspace = true }
 toml                   = "0.8"
+# Locale harvest (src/locale_harvest.rs): OpenProject's en.yml / de.yml.
+serde_yaml             = { workspace = true }
 
 [dev-dependencies]
 # Render-bake probe (tests/render_bake_probe.rs): harvests Rails views into

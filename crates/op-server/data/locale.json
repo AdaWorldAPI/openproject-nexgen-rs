@@ -1,0 +1,535 @@
+{
+  "schema": 1,
+  "keys": {
+    "activerecord.attributes.journal.notes": {
+      "en": "Notes",
+      "de": "Kommentare"
+    },
+    "activerecord.attributes.project.identifier": {
+      "en": "Identifier",
+      "de": "Kennung"
+    },
+    "activerecord.attributes.relation.lag": {
+      "en": "Lag",
+      "de": "Verzögerung"
+    },
+    "activerecord.attributes.relation.relation_type": {
+      "en": "Relation type",
+      "de": "Relationstyp"
+    },
+    "activerecord.attributes.status.default_done_ratio": {
+      "en": "% Complete",
+      "de": "% abgeschlossen"
+    },
+    "activerecord.attributes.status.is_readonly": {
+      "en": "Work package read-only",
+      "de": "Arbeitspakete schreibgeschützt"
+    },
+    "activerecord.attributes.time_entry.hours": {
+      "en": "Hours",
+      "de": "Stunden"
+    },
+    "activerecord.attributes.time_entry.ongoing": {
+      "en": "Ongoing",
+      "de": "Fortlaufend"
+    },
+    "activerecord.attributes.time_entry.spent_on": {
+      "en": "Date",
+      "de": "Datum"
+    },
+    "activerecord.attributes.type.is_milestone": {
+      "en": "Is milestone",
+      "de": "Ist ein Meilenstein"
+    },
+    "activerecord.attributes.user.admin": {
+      "en": "Administrator",
+      "de": "Administrator"
+    },
+    "activerecord.attributes.user.identity_url": {
+      "en": "Identity URL",
+      "de": "Identity URL"
+    },
+    "activerecord.attributes.user.language": {
+      "en": "Language",
+      "de": "Sprache"
+    },
+    "activerecord.attributes.user.last_login_on": {
+      "en": "Last login",
+      "de": "Letzte Anmeldung"
+    },
+    "activerecord.attributes.work_package.derived_done_ratio": {
+      "en": "Total % complete",
+      "de": "Insgesamt % abgeschlossen"
+    },
+    "activerecord.attributes.work_package.derived_remaining_hours": {
+      "en": "Total remaining work",
+      "de": "Verbleibende Arbeit insgesamt"
+    },
+    "activerecord.attributes.work_package.done_ratio": {
+      "en": "% Complete",
+      "de": "% abgeschlossen"
+    },
+    "activerecord.attributes.work_package.duration": {
+      "en": "Duration",
+      "de": "Dauer"
+    },
+    "activerecord.attributes.work_package.include_non_working_days.false": {
+      "en": "working days only",
+      "de": "Nur Werktage"
+    },
+    "activerecord.attributes.work_package.include_non_working_days.title": {
+      "en": "Working days",
+      "de": "Werktage"
+    },
+    "activerecord.attributes.work_package.include_non_working_days.true": {
+      "en": "include non-working days",
+      "de": "Mit Wochenenden"
+    },
+    "activerecord.attributes.work_package.parent": {
+      "en": "Parent",
+      "de": "Übergeordnetes Arbeitspaket"
+    },
+    "activerecord.attributes.work_package.remaining_hours": {
+      "en": "Remaining work",
+      "de": "Verbleibender Aufwand"
+    },
+    "activerecord.models.issue_priority": {
+      "en": {
+        "one": "Priority",
+        "other": "Priorities"
+      },
+      "de": {
+        "one": "Priorität",
+        "other": "Prioritäten"
+      }
+    },
+    "activerecord.models.relation": {
+      "en": {
+        "one": "Relation",
+        "other": "Relations"
+      },
+      "de": {
+        "one": "Beziehung",
+        "other": "Beziehungen"
+      }
+    },
+    "activerecord.models.time_entry": {
+      "en": {
+        "one": "Time entry",
+        "other": "Time entries"
+      },
+      "de": {
+        "one": "Zeitbuchung",
+        "other": "Zeitbuchungen"
+      }
+    },
+    "activerecord.models.user": {
+      "en": {
+        "one": "User",
+        "other": "Users"
+      },
+      "de": {
+        "one": "Benutzer",
+        "other": "Benutzer"
+      }
+    },
+    "activities.work_packages.activity_tab.no_results_title_text": {
+      "en": "No activity to display",
+      "de": "Keine Aktivität anzuzeigen"
+    },
+    "attributes.active": {
+      "en": "Active",
+      "de": "Aktiv"
+    },
+    "attributes.assigned_to": {
+      "en": "Assignee",
+      "de": "Zugewiesen an"
+    },
+    "attributes.author": {
+      "en": "Author",
+      "de": "Autor"
+    },
+    "attributes.category": {
+      "en": "Category",
+      "de": "Kategorie"
+    },
+    "attributes.comments": {
+      "en": "Comment",
+      "de": "Kommentar"
+    },
+    "attributes.created_at": {
+      "en": "Created on",
+      "de": "Erstellt"
+    },
+    "attributes.derived_estimated_hours": {
+      "en": "Total work",
+      "de": "Arbeit insgesamt"
+    },
+    "attributes.description": {
+      "en": "Description",
+      "de": "Beschreibung"
+    },
+    "attributes.due_date": {
+      "en": "Finish date",
+      "de": "Endtermin"
+    },
+    "attributes.estimated_hours": {
+      "en": "Work",
+      "de": "Aufwand"
+    },
+    "attributes.lock_version": {
+      "en": "Lock version",
+      "de": "Objektversion"
+    },
+    "attributes.name": {
+      "en": "Name",
+      "de": "Name"
+    },
+    "attributes.priority": {
+      "en": "Priority",
+      "de": "Priorität"
+    },
+    "attributes.project": {
+      "en": "Project",
+      "de": "Projekt"
+    },
+    "attributes.public": {
+      "en": "Public",
+      "de": "Öffentlich"
+    },
+    "attributes.responsible": {
+      "en": "Accountable",
+      "de": "Verantwortlich"
+    },
+    "attributes.start_date": {
+      "en": "Start date",
+      "de": "Anfangstermin"
+    },
+    "attributes.status": {
+      "en": "Status",
+      "de": "Status"
+    },
+    "attributes.subject": {
+      "en": "Subject",
+      "de": "Thema"
+    },
+    "attributes.type": {
+      "en": "Type",
+      "de": "Typ"
+    },
+    "attributes.updated_at": {
+      "en": "Updated on",
+      "de": "Aktualisiert am"
+    },
+    "attributes.version": {
+      "en": "Version",
+      "de": "Version"
+    },
+    "boards.label_board": {
+      "en": "Board",
+      "de": "Board"
+    },
+    "button_cancel": {
+      "en": "Cancel",
+      "de": "Abbrechen"
+    },
+    "button_create": {
+      "en": "Create",
+      "de": "Anlegen"
+    },
+    "button_delete": {
+      "en": "Delete",
+      "de": "Löschen"
+    },
+    "button_duplicate": {
+      "en": "Duplicate",
+      "de": "Duplizieren"
+    },
+    "button_edit": {
+      "en": "Edit",
+      "de": "Bearbeiten"
+    },
+    "button_save": {
+      "en": "Save",
+      "de": "Speichern"
+    },
+    "button_unwatch": {
+      "en": "Unwatch",
+      "de": "Nicht beobachten"
+    },
+    "button_watch": {
+      "en": "Watch",
+      "de": "Beobachten"
+    },
+    "date.abbr_day_names.0": {
+      "en": "Sun",
+      "de": "So"
+    },
+    "date.abbr_day_names.1": {
+      "en": "Mon",
+      "de": "Mo"
+    },
+    "date.abbr_day_names.2": {
+      "en": "Tue",
+      "de": "Di"
+    },
+    "date.abbr_day_names.3": {
+      "en": "Wed",
+      "de": "Mi"
+    },
+    "date.abbr_day_names.4": {
+      "en": "Thu",
+      "de": "Do"
+    },
+    "date.abbr_day_names.5": {
+      "en": "Fri",
+      "de": "Fr"
+    },
+    "date.abbr_day_names.6": {
+      "en": "Sat",
+      "de": "Sa"
+    },
+    "date.month_names.1": {
+      "en": "January",
+      "de": "Januar"
+    },
+    "date.month_names.10": {
+      "en": "October",
+      "de": "Oktober"
+    },
+    "date.month_names.11": {
+      "en": "November",
+      "de": "November"
+    },
+    "date.month_names.12": {
+      "en": "December",
+      "de": "Dezember"
+    },
+    "date.month_names.2": {
+      "en": "February",
+      "de": "Februar"
+    },
+    "date.month_names.3": {
+      "en": "March",
+      "de": "März"
+    },
+    "date.month_names.4": {
+      "en": "April",
+      "de": "April"
+    },
+    "date.month_names.5": {
+      "en": "May",
+      "de": "Mai"
+    },
+    "date.month_names.6": {
+      "en": "June",
+      "de": "Juni"
+    },
+    "date.month_names.7": {
+      "en": "July",
+      "de": "Juli"
+    },
+    "date.month_names.8": {
+      "en": "August",
+      "de": "August"
+    },
+    "date.month_names.9": {
+      "en": "September",
+      "de": "September"
+    },
+    "datetime.distance_in_words.x_days": {
+      "en": {
+        "one": "%{count} day",
+        "other": "%{count} days"
+      },
+      "de": {
+        "one": "%{count} Tag",
+        "other": "%{count} Tage"
+      }
+    },
+    "forums.show.sort.newest": {
+      "en": "Newest",
+      "de": "Neueste"
+    },
+    "label_activity": {
+      "en": "Activity",
+      "de": "Aktivität"
+    },
+    "label_calendar": {
+      "en": "Calendar",
+      "de": "Kalender"
+    },
+    "label_next": {
+      "en": "Next",
+      "de": "Weiter"
+    },
+    "label_not_found": {
+      "en": "not found",
+      "de": "nicht gefunden"
+    },
+    "label_overview": {
+      "en": "Overview",
+      "de": "Übersicht"
+    },
+    "label_previous": {
+      "en": "Previous",
+      "de": "Zurück"
+    },
+    "label_project": {
+      "en": "Project",
+      "de": "Projekt"
+    },
+    "label_project_plural": {
+      "en": "Projects",
+      "de": "Projekte"
+    },
+    "label_sort": {
+      "en": "Sort",
+      "de": "Sortierung"
+    },
+    "label_status": {
+      "en": "Status",
+      "de": "Status"
+    },
+    "label_status_plural": {
+      "en": "Statuses",
+      "de": "Status"
+    },
+    "label_type_plural": {
+      "en": "Types",
+      "de": "Typen"
+    },
+    "label_user_plural": {
+      "en": "Users",
+      "de": "Benutzer"
+    },
+    "label_version": {
+      "en": "Version",
+      "de": "Version"
+    },
+    "label_work_package": {
+      "en": "Work package",
+      "de": "Arbeitspaket"
+    },
+    "label_work_package_edit": {
+      "en": "Edit work package %{name}",
+      "de": "Arbeitspaket %{name} editieren"
+    },
+    "label_work_package_new": {
+      "en": "New work package",
+      "de": "Neues Arbeitspaket"
+    },
+    "label_work_package_plural": {
+      "en": "Work packages",
+      "de": "Arbeitspakete"
+    },
+    "notice_file_not_found": {
+      "en": "The page you were trying to access doesn't exist or has been removed.",
+      "de": "Die von Ihnen aufgerufene Seite existiert nicht oder ist verschoben worden."
+    },
+    "permission_edit_project": {
+      "en": "Edit project",
+      "de": "Projekt bearbeiten"
+    },
+    "scheduling.automatic": {
+      "en": "set to Automatic",
+      "de": "auf Automatisch setzen"
+    },
+    "scheduling.manual": {
+      "en": "set to Manual",
+      "de": "auf Manuell setzen"
+    },
+    "text_journal_changed_no_detail": {
+      "en": "%{label} updated",
+      "de": "%{label} aktualisiert"
+    },
+    "text_journal_changed_plain": {
+      "en": "%{label} changed from %{old} %{linebreak}to %{new}",
+      "de": "%{label} geändert von %{old} %{linebreak}zu %{new}"
+    },
+    "text_journal_deleted": {
+      "en": "%{label} deleted (%{old})",
+      "de": "%{label} %{old} wurde gelöscht"
+    },
+    "text_journal_deleted_no_detail": {
+      "en": "%{label} deleted",
+      "de": "%{label} aktualisiert"
+    },
+    "text_journal_set_to": {
+      "en": "%{label} set to %{value}",
+      "de": "%{label} wurde auf %{value} gesetzt"
+    },
+    "work_package_relations_tab.index.blankslate_heading": {
+      "en": "No relations",
+      "de": "Keine Beziehungen"
+    },
+    "work_package_relations_tab.lag.subject": {
+      "en": "Lag",
+      "de": "Verzögerung"
+    },
+    "work_package_relations_tab.relations.label_blocked_plural": {
+      "en": "blocked by",
+      "de": "Blockiert durch"
+    },
+    "work_package_relations_tab.relations.label_blocks_plural": {
+      "en": "blocks",
+      "de": "Blockiert"
+    },
+    "work_package_relations_tab.relations.label_child_plural": {
+      "en": "children",
+      "de": "Unteraufgaben"
+    },
+    "work_package_relations_tab.relations.label_duplicated_plural": {
+      "en": "duplicated by",
+      "de": "Dupliziert durch"
+    },
+    "work_package_relations_tab.relations.label_duplicates_plural": {
+      "en": "duplicates",
+      "de": "Duplikat von"
+    },
+    "work_package_relations_tab.relations.label_follows_plural": {
+      "en": "predecessors (before)",
+      "de": "Vorgänger"
+    },
+    "work_package_relations_tab.relations.label_includes_plural": {
+      "en": "includes",
+      "de": "enthält"
+    },
+    "work_package_relations_tab.relations.label_parent_plural": {
+      "en": "parent",
+      "de": "Übergeordnetes Arbeitspaket"
+    },
+    "work_package_relations_tab.relations.label_partof_plural": {
+      "en": "part of",
+      "de": "enthalten in"
+    },
+    "work_package_relations_tab.relations.label_precedes_plural": {
+      "en": "successors (after)",
+      "de": "Nachfolger"
+    },
+    "work_package_relations_tab.relations.label_relates_plural": {
+      "en": "related to",
+      "de": "Verwandt mit"
+    },
+    "work_package_relations_tab.relations.label_required_plural": {
+      "en": "required by",
+      "de": "die benötigt werden von"
+    },
+    "work_package_relations_tab.relations.label_requires_plural": {
+      "en": "requires",
+      "de": "benötigt"
+    },
+    "work_package_relations_tab.relations.new_child": {
+      "en": "Create new child",
+      "de": "Neue Unteraufgabe"
+    },
+    "work_packages.datepicker_modal.mode.title": {
+      "en": "Scheduling mode",
+      "de": "Planungsmodus"
+    },
+    "work_packages.delete_dialog.title": {
+      "en": "Delete work package",
+      "de": "Arbeitspaket löschen"
+    }
+  }
+}
