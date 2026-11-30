@@ -2130,6 +2130,353 @@ async fn delete_core<S: DeleteStore>(
     }
 }
 
+// ── Work-package lists (global + per project) ────────────────────────
+
+/// The id → name lookups a work-package list resolves its cells through.
+struct WpListNames<'a> {
+    statuses: &'a [StatusRow],
+    types: &'a [TypeRow],
+    users: &'a [UserRow],
+    projects: &'a [ProjectRow],
+}
+
+/// Every row of a paged `find_all`, page by page until a short page: a lookup
+/// cut at one page would show ids or misread statuses past it.
+async fn all_pages<T, F, Fut, E>(fetch: F) -> Result<Vec<T>, E>
+where
+    F: Fn(i64, i64) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<T>, E>>,
+{
+    const PAGE: i64 = 500;
+    let mut out = Vec::new();
+    loop {
+        let page = fetch(PAGE, out.len() as i64).await?;
+        let got = page.len();
+        out.extend(page);
+        if (got as i64) < PAGE {
+            return Ok(out);
+        }
+    }
+}
+
+/// Fetch the lookup tables a work-package list needs. A database error is the
+/// ready-to-send 500 page (never read as an empty list).
+#[expect(
+    clippy::result_large_err,
+    reason = "the Err is the ready-to-send error page, returned straight to the handler"
+)]
+async fn wp_list_names(
+    pool: &sqlx::PgPool,
+) -> Result<(Vec<StatusRow>, Vec<TypeRow>, Vec<UserRow>, Vec<ProjectRow>), Response> {
+    let statuses_repo = StatusRepository::new(pool.clone());
+    let statuses = all_pages(|l, o| statuses_repo.find_all(l, o))
+        .await
+        .map_err(internal_error)?;
+    let types_repo = TypeRepository::new(pool.clone());
+    let types = all_pages(|l, o| types_repo.find_all(l, o))
+        .await
+        .map_err(internal_error)?;
+    let users_repo = UserRepository::new(pool.clone());
+    let users = all_pages(|l, o| users_repo.find_all(l, o))
+        .await
+        .map_err(internal_error)?;
+    let projects_repo = ProjectRepository::new(pool.clone());
+    let projects = all_pages(|l, o| projects_repo.find_all(l, o))
+        .await
+        .map_err(internal_error)?;
+    Ok((statuses, types, users, projects))
+}
+
+/// GET `/work_packages` — the global work-package list. OpenProject's default
+/// query: every work package whose status is not closed, newest first.
+pub async fn work_package_list(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(pool) = state.db.clone() else {
+        return not_connected_page("Work packages", "the work package list").into_response();
+    };
+    let (statuses, types, users, projects) = match wp_list_names(&pool).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let page = match op_db::WorkPackageRepository::new(pool.clone())
+        .find_open(None, op_db::repository::Pagination::new(LIST_LIMIT, 0))
+        .await
+    {
+        Ok(page) => page,
+        Err(e) => return internal_error(e),
+    };
+    let names = WpListNames {
+        statuses: &statuses,
+        types: &types,
+        users: &users,
+        projects: &projects,
+    };
+    let fragment = format!(
+        "{}{}",
+        render_wp_list(&page.items, &names, true, sort_order(&query, "subject")),
+        truncation_note(page.items.len(), page.total)
+    );
+    Html(page_shell_at(
+        "/work_packages",
+        "Work packages",
+        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+    ))
+    .into_response()
+}
+
+/// GET `/projects/:id/work_packages` — one project's open work packages.
+pub async fn project_work_package_list(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(pool) = state.db.clone() else {
+        return not_connected_page("Work packages", "the work package list").into_response();
+    };
+    let project = match lookup(
+        ProjectRepository::new(pool.clone()).find_by_id(id).await,
+        "Project",
+        id,
+    ) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let (statuses, types, users, projects) = match wp_list_names(&pool).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let page = match op_db::WorkPackageRepository::new(pool.clone())
+        .find_open(Some(id), op_db::repository::Pagination::new(LIST_LIMIT, 0))
+        .await
+    {
+        Ok(page) => page,
+        Err(e) => return internal_error(e),
+    };
+
+    let names = WpListNames {
+        statuses: &statuses,
+        types: &types,
+        users: &users,
+        projects: &projects,
+    };
+    let fragment = format!(
+        "{}{}",
+        render_wp_list(&page.items, &names, false, sort_order(&query, "subject")),
+        truncation_note(page.items.len(), page.total)
+    );
+    let heading = format!(
+        "<p class=\"breadcrumb\"><a href=\"/projects/{id}\">← {}</a></p>",
+        esc(&project.name)
+    );
+    Html(page_shell_at(
+        "/projects",
+        &format!("Work packages — {}", esc(&project.name)),
+        &format!("{heading}<main>{fragment}</main>"),
+    ))
+    .into_response()
+}
+
+/// How many work packages one list page shows: the newest open ones.
+const LIST_LIMIT: i64 = 500;
+
+/// A visible note when a list shows fewer work packages than are open.
+fn truncation_note(shown: usize, total: i64) -> String {
+    if (shown as i64) < total {
+        format!("<p class=\"note\">Showing the newest {shown} of {total} open work packages.</p>")
+    } else {
+        String::new()
+    }
+}
+
+/// Render a work-package list fragment (pure — no DB access): only the
+/// packages whose status is not closed, newest id first, or by subject when
+/// `subject_order` asks. Columns: ID, Subject, Type, Status, Assignee, then
+/// Project (only when `with_project`; a per-project list already names it) and
+/// Updated.
+fn render_wp_list(
+    wps: &[op_db::work_packages::WorkPackageRow],
+    names: &WpListNames<'_>,
+    with_project: bool,
+    subject_order: Option<bool>,
+) -> String {
+    struct ListRow {
+        id: u64,
+        subject: String,
+        wp_href: String,
+        type_name: String,
+        status_name: String,
+        assignee: String,
+        project: String,
+        project_href: String,
+        updated: String,
+    }
+
+    let closed: std::collections::HashSet<i64> = names
+        .statuses
+        .iter()
+        .filter(|s| s.is_closed)
+        .map(|s| s.id)
+        .collect();
+    let status_names: HashMap<i64, &str> = names
+        .statuses
+        .iter()
+        .map(|s| (s.id, s.name.as_str()))
+        .collect();
+    let type_names: HashMap<i64, &str> = names
+        .types
+        .iter()
+        .map(|t| (t.id, t.name.as_str()))
+        .collect();
+    let user_names: HashMap<i64, String> =
+        names.users.iter().map(|u| (u.id, u.full_name())).collect();
+    let project_names: HashMap<i64, &str> = names
+        .projects
+        .iter()
+        .map(|p| (p.id, p.name.as_str()))
+        .collect();
+
+    let mut open: Vec<&op_db::work_packages::WorkPackageRow> = wps
+        .iter()
+        .filter(|w| !closed.contains(&w.status_id))
+        .collect();
+    open.sort_by_key(|w| std::cmp::Reverse(w.id));
+    if let Some(asc) = subject_order {
+        sort_by_text(&mut open, asc, |w| w.subject.clone());
+    }
+
+    let owned: Vec<ListRow> = open
+        .iter()
+        .map(|w| ListRow {
+            id: w.id as u64,
+            subject: w.subject.clone(),
+            wp_href: format!("/work_packages/{}", w.id),
+            type_name: type_names
+                .get(&w.type_id)
+                .map_or_else(|| format!("#{}", w.type_id), |n| (*n).to_string()),
+            status_name: status_names
+                .get(&w.status_id)
+                .map_or_else(|| format!("#{}", w.status_id), |n| (*n).to_string()),
+            // Unassigned is "—"; an assignee the lookup does not hold is "#id", like the
+            // other columns, so it never reads as unassigned.
+            assignee: w.assigned_to_id.map_or_else(
+                || "—".to_string(),
+                |u| {
+                    user_names
+                        .get(&u)
+                        .cloned()
+                        .unwrap_or_else(|| format!("#{u}"))
+                },
+            ),
+            project: project_names
+                .get(&w.project_id)
+                .map_or_else(|| format!("#{}", w.project_id), |n| (*n).to_string()),
+            project_href: format!("/projects/{}", w.project_id),
+            updated: w.updated_at.format("%Y-%m-%d %H:%M").to_string(),
+        })
+        .collect();
+
+    let class = project_work_item();
+    let mut columns: Vec<RenderColumn> = vec![
+        RenderColumn::new("id", "#", ColumnKind::IdLink),
+        RenderColumn::new("subject", caption_for("subject"), ColumnKind::PrimaryLink).sortable(),
+        RenderColumn::new("type", caption_for("type"), ColumnKind::Plain),
+        RenderColumn::new("status", caption_for("status"), ColumnKind::Plain),
+        RenderColumn::new("assignee", caption_for("assignee"), ColumnKind::Plain),
+    ];
+    if with_project {
+        columns.push(RenderColumn::new(
+            "project",
+            caption_for("project"),
+            ColumnKind::RecordRef,
+        ));
+    }
+    columns.push(RenderColumn::new("updated", "Updated", ColumnKind::Plain));
+
+    fn cell<'a>(columns: &'a [RenderColumn], i: usize, data: CellData<'a>) -> CellSource<'a> {
+        CellSource {
+            column: &columns[i],
+            css_classes: "",
+            data,
+        }
+    }
+
+    let rows: Vec<RowSource> = owned
+        .iter()
+        .map(|o| {
+            let mut inline = vec![
+                cell(
+                    &columns,
+                    0,
+                    CellData::IdLink {
+                        id: o.id,
+                        href: &o.wp_href,
+                    },
+                ),
+                cell(
+                    &columns,
+                    1,
+                    CellData::PrimaryLink {
+                        label: &o.subject,
+                        href: &o.wp_href,
+                    },
+                ),
+                cell(
+                    &columns,
+                    2,
+                    CellData::Plain {
+                        value: &o.type_name,
+                    },
+                ),
+                cell(
+                    &columns,
+                    3,
+                    CellData::Plain {
+                        value: &o.status_name,
+                    },
+                ),
+                cell(&columns, 4, CellData::Plain { value: &o.assignee }),
+            ];
+            let mut next = 5;
+            if with_project {
+                inline.push(cell(
+                    &columns,
+                    next,
+                    CellData::RecordRef {
+                        label: &o.project,
+                        href: &o.project_href,
+                        target_concept: "project",
+                    },
+                ));
+                next += 1;
+            }
+            inline.push(cell(&columns, next, CellData::Plain { value: &o.updated }));
+            RowSource {
+                record_id: o.id,
+                css_classes: "",
+                group: None,
+                inline,
+                block: vec![],
+            }
+        })
+        .collect();
+
+    let concept = class.canonical_concept.clone().unwrap_or_default();
+    let class_id = canonical_concept_id(&concept).unwrap_or(0);
+
+    render_list(
+        "Work packages",
+        class_id,
+        &concept,
+        &columns,
+        &Vec::new(),
+        &rows,
+    )
+    .unwrap_or_else(|e| format!("<pre>render error: {e}</pre>"))
+}
+
 // ── Project index ────────────────────────────────────────────────────
 
 /// GET `/projects` — the project list page. Closes the `nav::menu()`
@@ -3231,6 +3578,153 @@ mod tests {
         let mut items = vec![(1, "b"), (2, "A"), (3, "a"), (4, "c")];
         sort_by_text(&mut items, false, |i| i.1.to_string());
         assert_eq!(items.iter().map(|i| i.0).collect::<Vec<_>>(), [4, 1, 2, 3]);
+    }
+
+    /// Fixture for the list tests: an open status (1), a closed one (2), one
+    /// project, one type and one user.
+    fn list_fixture() -> (Vec<StatusRow>, Vec<TypeRow>, Vec<UserRow>, Vec<ProjectRow>) {
+        let mut closed = status(2, "Closed", 2);
+        closed.is_closed = true;
+        (
+            vec![status(1, "New", 1), closed],
+            vec![wp_type(1, "Task")],
+            vec![user(5, "Ada", "Lovelace")],
+            vec![project(10, "Nexgen")],
+        )
+    }
+
+    fn render_list_for(
+        wps: &[op_db::work_packages::WorkPackageRow],
+        with_project: bool,
+        sort: Option<bool>,
+    ) -> String {
+        let (statuses, types, users, projects) = list_fixture();
+        let names = WpListNames {
+            statuses: &statuses,
+            types: &types,
+            users: &users,
+            projects: &projects,
+        };
+        render_wp_list(wps, &names, with_project, sort)
+    }
+
+    /// The default query is "all open": a package in a closed status is absent.
+    /// The fixture holds a closed row, so removing the filter fails this test.
+    #[test]
+    fn the_work_package_list_keeps_only_open_packages() {
+        let wps = vec![
+            work_package(101, "Still open", 10, 1, 0),
+            work_package(102, "Already finished", 10, 2, 100),
+        ];
+        let html = render_list_for(&wps, true, None);
+        assert!(html.contains("Still open"), "{html}");
+        assert!(!html.contains("Already finished"), "{html}");
+    }
+
+    /// Unassigned shows "—"; an assignee missing from the lookup shows "#id"
+    /// and a known one their name, so a lookup gap never reads as unassigned.
+    #[test]
+    fn an_unknown_assignee_is_not_shown_as_unassigned() {
+        let mut known = work_package(101, "Known assignee", 10, 1, 0);
+        known.assigned_to_id = Some(5);
+        let mut unknown = work_package(102, "Unknown assignee", 10, 1, 0);
+        unknown.assigned_to_id = Some(999);
+        let mut nobody = work_package(103, "Nobody", 10, 1, 0);
+        nobody.assigned_to_id = None;
+        let html = render_list_for(&[known, unknown, nobody], true, None);
+        assert!(html.contains("Ada Lovelace"), "{html}");
+        assert!(html.contains("#999"), "{html}");
+        assert!(html.contains("—"), "{html}");
+    }
+
+    /// Without a `?sort=` the newest id comes first.
+    #[test]
+    fn the_work_package_list_defaults_to_id_descending() {
+        let wps = vec![
+            work_package(101, "Oldest item", 10, 1, 0),
+            work_package(103, "Newest item", 10, 1, 0),
+            work_package(102, "Middle item", 10, 1, 0),
+        ];
+        let html = render_list_for(&wps, true, None);
+        let at = |t: &str| html.find(t).expect("subject rendered");
+        assert!(
+            at("Newest item") < at("Middle item") && at("Middle item") < at("Oldest item"),
+            "{html}"
+        );
+    }
+
+    /// `?sort=subject:asc` and `:desc` reorder, and differ from each other.
+    #[test]
+    fn the_work_package_list_sorts_by_subject_both_ways() {
+        let wps = vec![
+            work_package(101, "beta", 10, 1, 0),
+            work_package(102, "Alpha", 10, 1, 0),
+            work_package(103, "gamma", 10, 1, 0),
+        ];
+        let order = |sort: Option<bool>| -> Vec<usize> {
+            let html = render_list_for(&wps, true, sort);
+            ["Alpha", "beta", "gamma"]
+                .iter()
+                .map(|t| html.find(t).expect("subject rendered"))
+                .collect()
+        };
+        let asc = order(Some(true));
+        assert!(asc[0] < asc[1] && asc[1] < asc[2], "{asc:?}");
+        let desc = order(Some(false));
+        assert!(desc[0] > desc[1] && desc[1] > desc[2], "{desc:?}");
+    }
+
+    /// The global list has a Project column linking to the project; the
+    /// per-project list omits it. The other columns are present in both.
+    #[test]
+    fn only_the_global_list_has_a_project_column() {
+        let wps = vec![work_package(101, "Fix it", 10, 1, 0)];
+        let global = render_list_for(&wps, true, None);
+        assert!(global.contains(">Project<"), "{global}");
+        assert!(global.contains("href=\"/projects/10\""), "{global}");
+        let scoped = render_list_for(&wps, false, None);
+        assert!(!scoped.contains(">Project<"), "{scoped}");
+        assert!(!scoped.contains("href=\"/projects/10\""), "{scoped}");
+        for html in [&global, &scoped] {
+            for caption in ["Subject", "Type", "Status", "Assignee", "Updated"] {
+                assert!(html.contains(caption), "{caption} missing: {html}");
+            }
+            assert!(html.contains("href=\"/work_packages/101\""), "{html}");
+        }
+    }
+
+    /// A list cut at its limit says so; a complete list says nothing.
+    #[test]
+    fn a_cut_list_says_how_many_are_open() {
+        assert_eq!(truncation_note(27, 27), "");
+        let note = truncation_note(500, 612);
+        assert!(note.contains("newest 500 of 612"), "{note}");
+    }
+
+    /// The project list marks `/projects` and the global list marks
+    /// `/work_packages` in the side menu, exactly one entry each.
+    #[test]
+    fn the_list_pages_mark_their_side_menu_entry() {
+        let scoped = page_shell_at("/projects", "Work packages", "<main></main>");
+        assert!(
+            scoped.contains("<a href=\"/projects\" aria-current=\"page\">"),
+            "{scoped}"
+        );
+        assert_eq!(
+            scoped.matches("\" aria-current=\"page\">").count(),
+            1,
+            "{scoped}"
+        );
+        let global = page_shell_at("/work_packages", "Work packages", "<main></main>");
+        assert!(
+            global.contains("<a href=\"/work_packages\" aria-current=\"page\">"),
+            "{global}"
+        );
+        assert_eq!(
+            global.matches("\" aria-current=\"page\">").count(),
+            1,
+            "{global}"
+        );
     }
 
     /// The Edit link is shown only when the caller may edit; otherwise the
