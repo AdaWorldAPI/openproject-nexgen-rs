@@ -17,11 +17,18 @@ set -euo pipefail
 tree=$1 crate=$2 out=$3 patch=${4:-}
 here=$(cd "$(dirname "$0")" && pwd)
 : "${CHARON_BIN:?}" "${RUFF_CHARON:?}" "${XC_TARGET:?}"
-SQLX_SRC=${SQLX_SRC:-$(ls -d "$HOME"/.cargo/registry/src/*/sqlx-postgres-0.7.4 | head -1)}
 mkdir -p "$out" "$XC_TARGET"
 llbc="$XC_TARGET/${crate//-/_}.llbc"
 cargo_args=()
 if [ "$patch" = "--sqlx-patch" ]; then
+  # Looked up only here: an unpatched extraction (sqlx 0.8 trees) needs no sqlx 0.7 source.
+  if [ -z "${SQLX_SRC:-}" ]; then
+    SQLX_SRC=$(compgen -G "$HOME/.cargo/registry/src/*/sqlx-postgres-0.7.4" | head -1 || true)
+  fi
+  if [ -z "$SQLX_SRC" ] || [ ! -d "$SQLX_SRC" ]; then
+    echo "--sqlx-patch needs a pristine sqlx-postgres-0.7.4 source; set SQLX_SRC" >&2
+    exit 2
+  fi
   p="$XC_TARGET/sqlx-postgres-0.7.4"
   if [ ! -d "$p" ]; then
     cp -r "$SQLX_SRC" "$p"
@@ -34,4 +41,4 @@ start=$(date +%s)
 PATH="$CHARON_BIN:$PATH" CARGO_TARGET_DIR="$XC_TARGET/cargo" \
   charon cargo --dest-file "$llbc" -- "${cargo_args[@]}"
 echo "charon_seconds	$crate	$(( $(date +%s) - start ))"
-CHARON_TSV=1 "$RUFF_CHARON" import "$out" "$llbc" "${crate//-/_}"
+"$RUFF_CHARON" import "$out" "$llbc" "${crate//-/_}"
