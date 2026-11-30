@@ -114,11 +114,17 @@ pub fn cookie_from_headers(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// `Set-Cookie` value for the CSRF cookie. `HttpOnly` (script never needs it), `SameSite=Strict`
-/// (never sent on a cross-site request), `Secure` when the deploy is HTTPS.
+/// `Set-Cookie` value for the CSRF cookie. `HttpOnly` (script never needs it), `SameSite=Lax`
+/// (not sent on a cross-site POST, which is what the double-submit check needs), `Secure` when
+/// the deploy is HTTPS.
+///
+/// Lax, not Strict: under Strict the browser withholds the cookie from every top-level
+/// navigation that starts on another site, so each such landing looked cookie-less, minted a new
+/// cookie and overwrote the one the forms in the visitor's other tabs were bound to, which broke
+/// those forms. Lax sends it on those navigations (GET only) and still not on a cross-site POST.
 pub fn set_cookie_value(value: &str, secure: bool) -> String {
     format!(
-        "{CSRF_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict{}",
+        "{CSRF_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax{}",
         if secure { "; Secure" } else { "" }
     )
 }
@@ -558,7 +564,7 @@ mod tests {
         assert_eq!(cookie_from_headers(&HeaderMap::new()), None);
         assert!(set_cookie_value(&good, true).ends_with("; Secure"));
         assert!(!set_cookie_value(&good, false).contains("Secure"));
-        assert!(set_cookie_value(&good, false).contains("HttpOnly; SameSite=Strict"));
+        assert!(set_cookie_value(&good, false).contains("HttpOnly; SameSite=Lax"));
     }
 
     #[test]

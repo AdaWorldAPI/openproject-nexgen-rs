@@ -1176,7 +1176,7 @@ pub async fn work_package_detail(
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
     let toolbar = wp_detail_toolbar(&PgWpStore { pool: pool.clone() }, &ctx, id).await;
-    let mut resp = private_no_store(
+    let resp = private_no_store(
         Html(page_shell_at(
             "/",
             &format!("Work package #{id} — {}", esc(&wp.subject)),
@@ -1184,10 +1184,14 @@ pub async fn work_package_detail(
         ))
         .into_response(),
     );
-    if let Some(cookie) = toolbar.fresh_cookie {
-        if let Ok(v) =
-            HeaderValue::from_str(&write_guard::set_cookie_value(&cookie, ctx.secure_cookie))
-        {
+    with_form_cookie(resp, toolbar.fresh_cookie.as_deref(), ctx.secure_cookie)
+}
+
+/// `resp` with the CSRF cookie set when the page minted one (`fresh`): the cookie its form
+/// tokens are bound to, which the browser must send back with the post.
+fn with_form_cookie(mut resp: Response, fresh: Option<&str>, secure: bool) -> Response {
+    if let Some(cookie) = fresh {
+        if let Ok(v) = HeaderValue::from_str(&write_guard::set_cookie_value(cookie, secure)) {
             resp.headers_mut().append(header::SET_COOKIE, v);
         }
     }
@@ -6743,7 +6747,7 @@ mod write_path_tests {
             .to_str()
             .unwrap()
             .to_owned();
-        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Lax"));
         let cookie_value = set_cookie
             .strip_prefix("op_csrf=")
             .and_then(|r| r.split(';').next())
@@ -7755,6 +7759,45 @@ mod write_path_tests {
     }
 
     // ── watch / unwatch ──────────────────────────────────────────────
+
+    /// The detail page's cookie wiring: a request without the cookie gets one back, and the
+    /// token in the toolbar is bound to exactly that cookie; a request that has it gets none.
+    #[tokio::test]
+    async fn the_detail_page_sets_the_cookie_its_token_is_bound_to_only_when_it_minted_one() {
+        let who = alice();
+        let fake = Fake::new().member_of(PROJECT, &[VIEW_WORK_PACKAGES]);
+        let none = HeaderMap::new();
+        let bar = wp_detail_toolbar(&fake, &ctx(Some(&who), &none, false), 101).await;
+        let resp = with_form_cookie(
+            Html(bar.html.clone()).into_response(),
+            bar.fresh_cookie.as_deref(),
+            false,
+        );
+        let set = resp.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let minted = set
+            .strip_prefix(&format!("{}=", write_guard::CSRF_COOKIE))
+            .and_then(|r| r.split(';').next())
+            .unwrap()
+            .to_owned();
+        let token = write_guard::token_for(SECRET, &minted, "oidc:alice");
+        assert!(
+            bar.html.contains(&token),
+            "token bound to the cookie that is set"
+        );
+
+        let c = cookie();
+        let headers = headers_with_cookie(&c);
+        let bar = wp_detail_toolbar(&fake, &ctx(Some(&who), &headers, false), 101).await;
+        let resp = with_form_cookie(
+            Html(bar.html).into_response(),
+            bar.fresh_cookie.as_deref(),
+            false,
+        );
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+    }
 
     fn viewer() -> Fake {
         Fake::new().member_of(PROJECT, &[VIEW_WORK_PACKAGES])
