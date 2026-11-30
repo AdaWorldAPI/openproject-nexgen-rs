@@ -651,7 +651,9 @@ async fn debug_output_shows_no_key_material_token_or_cookie() {
         format!("{:?}", CallbackError::Token),
     ];
     for s in &shown {
-        assert!(!s.contains("1, 1, 1") && !s.contains("0101"), "{s}");
+        // The session key is 32 bytes of 0x01; its hex is a run of "01". Look for a run of eight
+        // characters: four (`0101`) also turns up inside `expires_at`, a Unix time (1796010146).
+        assert!(!s.contains("1, 1, 1") && !s.contains("01010101"), "{s}");
         assert!(!s.contains("test-secret-value"), "{s}");
         assert!(!s.contains(&f.session_cookie) && !s.contains(&tok), "{s}");
         assert!(!s.contains("person@one.example.test"), "{s}");
