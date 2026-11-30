@@ -376,6 +376,10 @@ fn build_router_with(
             get(board::work_package_delete_form).post(board::work_package_delete),
         )
         .route(
+            "/work_packages/:id/copy",
+            get(board::work_package_copy_form),
+        )
+        .route(
             "/work_packages/:id/edit",
             get(board::work_package_edit_form).post(board::work_package_update),
         )
