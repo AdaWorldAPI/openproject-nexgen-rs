@@ -125,7 +125,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               }
@@ -146,7 +146,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               },
@@ -358,13 +358,13 @@
       "residual": {
         "attempts": [],
         "evidence": [],
-        "locator": "ruby app/contracts/work_packages/create_contract.rb:57; rust crates/op-services/src/work_packages/mutation.rs bytes 21601..21805 (lines 494-500)",
+        "locator": "ruby app/contracts/work_packages/create_contract.rb:57; rust crates/op-services/src/work_packages/mutation.rs bytes 23555..23759 (lines 524-530)",
         "owner_stage": "RustExtraction",
         "proposed_remedy": {
           "claim_change": "Slag(RustBodyNotStructured) -> Agreement or RubyOnly, decided by the structured edge",
           "missing_fact": "a structured body for op_services::work_packages::mutation::create",
           "negative_control": "remove the call from a structured body: the row must become RubyOnly, never stay Agreement",
-          "source_location": "crates/op-services/src/work_packages/mutation.rs bytes 21601..21805 (lines 494-500)",
+          "source_location": "crates/op-services/src/work_packages/mutation.rs bytes 23555..23759 (lines 524-530)",
           "source_revision": "nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690 (store files hash-checked against the checkout)",
           "supplier": "Charon structuring of async bodies, or a synchronous seam the call graph can see",
           "supplier_exists": false,
@@ -384,7 +384,7 @@
       "runtime_evidence": "CITED, not run here: op-server board::executed_db (needs OP_TEST_DATABASE_URL) asserts mutation::create in a project without rights returns Forbidden and inserts no row (step 6)",
       "runtime_verdict": "Unverified",
       "rust": {
-        "span": "crates/op-services/src/work_packages/mutation.rs bytes 21601..21805 (lines 494-500): DEFINES op_services::work_packages::mutation::create -> op_services::work_packages::mutation::create"
+        "span": "crates/op-services/src/work_packages/mutation.rs bytes 23555..23759 (lines 524-530): DEFINES op_services::work_packages::mutation::create -> op_services::work_packages::mutation::create"
       },
       "structural_verdict": "Slag(RustBodyNotStructured)"
     },
@@ -404,13 +404,13 @@
       "residual": {
         "attempts": [],
         "evidence": [],
-        "locator": "ruby app/services/work_packages/create_service.rb:64; rust crates/op-services/src/work_packages/mutation.rs bytes 21601..21805 (lines 494-500)",
+        "locator": "ruby app/services/work_packages/create_service.rb:64; rust crates/op-services/src/work_packages/mutation.rs bytes 23555..23759 (lines 524-530)",
         "owner_stage": "RustExtraction",
         "proposed_remedy": {
           "claim_change": "Slag(RustBodyNotStructured) -> Agreement or RubyOnly, decided by the structured edge",
           "missing_fact": "a structured body for op_services::work_packages::mutation::create",
           "negative_control": "remove the call from a structured body: the row must become RubyOnly, never stay Agreement",
-          "source_location": "crates/op-services/src/work_packages/mutation.rs bytes 21601..21805 (lines 494-500)",
+          "source_location": "crates/op-services/src/work_packages/mutation.rs bytes 23555..23759 (lines 524-530)",
           "source_revision": "nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690 (store files hash-checked against the checkout)",
           "supplier": "Charon structuring of async bodies, or a synchronous seam the call graph can see",
           "supplier_exists": false,
@@ -430,7 +430,7 @@
       "runtime_evidence": "CITED, not run here: op-server board::executed_db (needs OP_TEST_DATABASE_URL) asserts mutation::create over PgMutationStore commits the row (step 2); a failure after the INSERT rolls it back (step 7)",
       "runtime_verdict": "Unverified",
       "rust": {
-        "span": "crates/op-services/src/work_packages/mutation.rs bytes 21601..21805 (lines 494-500): DEFINES op_services::work_packages::mutation::create -> op_services::work_packages::mutation::create"
+        "span": "crates/op-services/src/work_packages/mutation.rs bytes 23555..23759 (lines 524-530): DEFINES op_services::work_packages::mutation::create -> op_services::work_packages::mutation::create"
       },
       "structural_verdict": "Slag(RustBodyNotStructured)"
     },
@@ -517,7 +517,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               }
@@ -538,7 +538,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               },
@@ -552,13 +552,13 @@
             "source_side_parsed": true
           }
         ],
-        "locator": "ruby app/contracts/work_packages/create_contract.rb:37; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+        "locator": "ruby app/contracts/work_packages/create_contract.rb:37; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
         "owner_stage": "DataWitness",
         "proposed_remedy": {
           "claim_change": "none structurally (stays Slag(RepresentedAsData)); lifecycle -> RESOLVED(DataWitness)",
           "missing_fact": "none for the behaviour: table data is invisible to a call graph",
           "negative_control": "swap And/Or in the ruff expression, or rotate the attribute mapping: the witness must fail",
-          "source_location": "app/contracts/work_packages/create_contract.rb:37 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+          "source_location": "app/contracts/work_packages/create_contract.rb:37 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
           "source_revision": "openproject 2725194454c895dfab6ff2685d9688b0cba53068; nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690 (store files hash-checked against the checkout)",
           "supplier": "data witness: ruff's GuardExpr truth table against production is_writable over the generated ATTRIBUTES",
           "supplier_exists": true,
@@ -578,7 +578,7 @@
       "runtime_evidence": "EXECUTED 5 compared, 0 mismatches (op_contracts is_writable vs trace writable[author_id] (1 unresolved, not compared))",
       "runtime_verdict": "ExecutedAgreement",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
+        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
       },
       "structural_verdict": "Slag(RepresentedAsData)"
     },
@@ -621,7 +621,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               }
@@ -642,7 +642,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               },
@@ -656,13 +656,13 @@
             "source_side_parsed": true
           }
         ],
-        "locator": "ruby app/contracts/work_packages/base_contract.rb:77; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+        "locator": "ruby app/contracts/work_packages/base_contract.rb:77; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
         "owner_stage": "DataWitness",
         "proposed_remedy": {
           "claim_change": "none structurally (stays Slag(RepresentedAsData)); lifecycle -> RESOLVED(DataWitness)",
           "missing_fact": "none for the behaviour: table data is invisible to a call graph",
           "negative_control": "swap And/Or in the ruff expression, or rotate the attribute mapping: the witness must fail",
-          "source_location": "app/contracts/work_packages/base_contract.rb:77 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+          "source_location": "app/contracts/work_packages/base_contract.rb:77 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
           "source_revision": "openproject 2725194454c895dfab6ff2685d9688b0cba53068; nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690 (store files hash-checked against the checkout)",
           "supplier": "data witness: ruff's GuardExpr truth table against production is_writable over the generated ATTRIBUTES",
           "supplier_exists": true,
@@ -682,7 +682,7 @@
       "runtime_evidence": "EXECUTED 6 compared, 0 mismatches (op_contracts is_writable vs trace writable[derived_done_ratio] (0 unresolved, not compared))",
       "runtime_verdict": "ExecutedAgreement",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
+        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
       },
       "structural_verdict": "Slag(RepresentedAsData)"
     },
@@ -725,7 +725,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               }
@@ -746,7 +746,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               },
@@ -760,13 +760,13 @@
             "source_side_parsed": true
           }
         ],
-        "locator": "ruby app/contracts/work_packages/base_contract.rb:83; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+        "locator": "ruby app/contracts/work_packages/base_contract.rb:83; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
         "owner_stage": "DataWitness",
         "proposed_remedy": {
           "claim_change": "none structurally (stays Slag(RepresentedAsData)); lifecycle -> RESOLVED(DataWitness)",
           "missing_fact": "none for the behaviour: table data is invisible to a call graph",
           "negative_control": "swap And/Or in the ruff expression, or rotate the attribute mapping: the witness must fail",
-          "source_location": "app/contracts/work_packages/base_contract.rb:83 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+          "source_location": "app/contracts/work_packages/base_contract.rb:83 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
           "source_revision": "openproject 2725194454c895dfab6ff2685d9688b0cba53068; nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690 (store files hash-checked against the checkout)",
           "supplier": "data witness: ruff's GuardExpr truth table against production is_writable over the generated ATTRIBUTES",
           "supplier_exists": true,
@@ -786,7 +786,7 @@
       "runtime_evidence": "EXECUTED 6 compared, 0 mismatches (op_contracts is_writable vs trace writable[derived_estimated_hours] (0 unresolved, not compared))",
       "runtime_verdict": "ExecutedAgreement",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
+        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
       },
       "structural_verdict": "Slag(RepresentedAsData)"
     },
@@ -829,7 +829,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               }
@@ -850,7 +850,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               },
@@ -864,13 +864,13 @@
             "source_side_parsed": true
           }
         ],
-        "locator": "ruby app/contracts/work_packages/base_contract.rb:91; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+        "locator": "ruby app/contracts/work_packages/base_contract.rb:91; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
         "owner_stage": "DataWitness",
         "proposed_remedy": {
           "claim_change": "none structurally (stays Slag(RepresentedAsData)); lifecycle -> RESOLVED(DataWitness)",
           "missing_fact": "none for the behaviour: table data is invisible to a call graph",
           "negative_control": "swap And/Or in the ruff expression, or rotate the attribute mapping: the witness must fail",
-          "source_location": "app/contracts/work_packages/base_contract.rb:91 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+          "source_location": "app/contracts/work_packages/base_contract.rb:91 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
           "source_revision": "openproject 2725194454c895dfab6ff2685d9688b0cba53068; nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690 (store files hash-checked against the checkout)",
           "supplier": "data witness: ruff's GuardExpr truth table against production is_writable over the generated ATTRIBUTES",
           "supplier_exists": true,
@@ -890,7 +890,7 @@
       "runtime_evidence": "EXECUTED 6 compared, 0 mismatches (op_contracts is_writable vs trace writable[derived_remaining_hours] (0 unresolved, not compared))",
       "runtime_verdict": "ExecutedAgreement",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
+        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
       },
       "structural_verdict": "Slag(RepresentedAsData)"
     },
@@ -933,7 +933,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               }
@@ -954,7 +954,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               },
@@ -968,13 +968,13 @@
             "source_side_parsed": true
           }
         ],
-        "locator": "ruby app/contracts/work_packages/base_contract.rb:67; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+        "locator": "ruby app/contracts/work_packages/base_contract.rb:67; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
         "owner_stage": "DataWitness",
         "proposed_remedy": {
           "claim_change": "none structurally (stays Slag(RepresentedAsData)); lifecycle -> RESOLVED(DataWitness)",
           "missing_fact": "none for the behaviour: table data is invisible to a call graph",
           "negative_control": "swap And/Or in the ruff expression, or rotate the attribute mapping: the witness must fail",
-          "source_location": "app/contracts/work_packages/base_contract.rb:67 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+          "source_location": "app/contracts/work_packages/base_contract.rb:67 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
           "source_revision": "openproject 2725194454c895dfab6ff2685d9688b0cba53068; nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690 (store files hash-checked against the checkout)",
           "supplier": "data witness: ruff's GuardExpr truth table against production is_writable over the generated ATTRIBUTES",
           "supplier_exists": true,
@@ -994,7 +994,7 @@
       "runtime_evidence": "EXECUTED 1 compared, 0 mismatches (op_contracts is_writable vs trace writable[done_ratio] (5 unresolved, not compared))",
       "runtime_verdict": "ExecutedAgreement",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
+        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
       },
       "structural_verdict": "Slag(RepresentedAsData)"
     },
@@ -1037,7 +1037,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               }
@@ -1058,7 +1058,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               },
@@ -1072,13 +1072,13 @@
             "source_side_parsed": true
           }
         ],
-        "locator": "ruby app/contracts/work_packages/base_contract.rb:132; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+        "locator": "ruby app/contracts/work_packages/base_contract.rb:132; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
         "owner_stage": "DataWitness",
         "proposed_remedy": {
           "claim_change": "none structurally (stays Slag(RepresentedAsData)); lifecycle -> RESOLVED(DataWitness)",
           "missing_fact": "none for the behaviour: table data is invisible to a call graph",
           "negative_control": "swap And/Or in the ruff expression, or rotate the attribute mapping: the witness must fail",
-          "source_location": "app/contracts/work_packages/base_contract.rb:132 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+          "source_location": "app/contracts/work_packages/base_contract.rb:132 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
           "source_revision": "openproject 2725194454c895dfab6ff2685d9688b0cba53068; nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690 (store files hash-checked against the checkout)",
           "supplier": "data witness: ruff's GuardExpr truth table against production is_writable over the generated ATTRIBUTES",
           "supplier_exists": true,
@@ -1098,7 +1098,7 @@
       "runtime_evidence": "EXECUTED 6 compared, 0 mismatches (op_contracts is_writable vs trace writable[due_date] (0 unresolved, not compared))",
       "runtime_verdict": "ExecutedAgreement",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
+        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
       },
       "structural_verdict": "Slag(RepresentedAsData)"
     },
@@ -1141,7 +1141,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               }
@@ -1162,7 +1162,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               },
@@ -1176,13 +1176,13 @@
             "source_side_parsed": true
           }
         ],
-        "locator": "ruby app/contracts/work_packages/base_contract.rb:120; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+        "locator": "ruby app/contracts/work_packages/base_contract.rb:120; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
         "owner_stage": "DataWitness",
         "proposed_remedy": {
           "claim_change": "none structurally (stays Slag(RepresentedAsData)); lifecycle -> RESOLVED(DataWitness)",
           "missing_fact": "none for the behaviour: table data is invisible to a call graph",
           "negative_control": "swap And/Or in the ruff expression, or rotate the attribute mapping: the witness must fail",
-          "source_location": "app/contracts/work_packages/base_contract.rb:120 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+          "source_location": "app/contracts/work_packages/base_contract.rb:120 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
           "source_revision": "openproject 2725194454c895dfab6ff2685d9688b0cba53068; nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690 (store files hash-checked against the checkout)",
           "supplier": "data witness: ruff's GuardExpr truth table against production is_writable over the generated ATTRIBUTES",
           "supplier_exists": true,
@@ -1202,7 +1202,7 @@
       "runtime_evidence": "EXECUTED 6 compared, 0 mismatches (op_contracts is_writable vs trace writable[ignore_non_working_days] (0 unresolved, not compared))",
       "runtime_verdict": "ExecutedAgreement",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
+        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
       },
       "structural_verdict": "Slag(RepresentedAsData)"
     },
@@ -1245,7 +1245,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               }
@@ -1266,7 +1266,7 @@
                 "root": "Source"
               },
               {
-                "fnv64": "bb96eb2474e69214",
+                "fnv64": "00a608660b84d0f1",
                 "path": "crates/op-contracts/src/work_packages/generated_create_admission.rs",
                 "root": "Target"
               },
@@ -1280,13 +1280,13 @@
             "source_side_parsed": true
           }
         ],
-        "locator": "ruby app/contracts/work_packages/base_contract.rb:125; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+        "locator": "ruby app/contracts/work_packages/base_contract.rb:125; rust crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
         "owner_stage": "DataWitness",
         "proposed_remedy": {
           "claim_change": "none structurally (stays Slag(RepresentedAsData)); lifecycle -> RESOLVED(DataWitness)",
           "missing_fact": "none for the behaviour: table data is invisible to a call graph",
           "negative_control": "swap And/Or in the ruff expression, or rotate the attribute mapping: the witness must fail",
-          "source_location": "app/contracts/work_packages/base_contract.rb:125 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46)",
+          "source_location": "app/contracts/work_packages/base_contract.rb:125 ; crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46)",
           "source_revision": "openproject 2725194454c895dfab6ff2685d9688b0cba53068; nexgen 8d38cd39901d545a234ba01b5268ba91c18fa690 (store files hash-checked against the checkout)",
           "supplier": "data witness: ruff's GuardExpr truth table against production is_writable over the generated ATTRIBUTES",
           "supplier_exists": true,
@@ -1306,7 +1306,7 @@
       "runtime_evidence": "EXECUTED 6 compared, 0 mismatches (op_contracts is_writable vs trace writable[start_date] (0 unresolved, not compared))",
       "runtime_verdict": "ExecutedAgreement",
       "rust": {
-        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2057..6267 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
+        "span": "crates/op-contracts/src/work_packages/generated_create_admission.rs bytes 2032..6242 (lines 16-46): SYNTHETIC op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const -> op_contracts::work_packages::generated_create_admission::ATTRIBUTES::promoted_const"
       },
       "structural_verdict": "Slag(RepresentedAsData)"
     }

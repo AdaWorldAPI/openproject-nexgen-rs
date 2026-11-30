@@ -4172,6 +4172,13 @@ impl CreationStore for FailAfterInsert {
         .author_id(caller)
         .await
     }
+    async fn type_enabled(&self, project_id: i64, type_id: i64) -> Result<bool, StoreFailure> {
+        PgMutationStore {
+            pool: self.pool.clone(),
+        }
+        .type_enabled(project_id, type_id)
+        .await
+    }
     async fn first_enabled_type(&self, project_id: i64) -> Result<Option<i64>, StoreFailure> {
         PgMutationStore {
             pool: self.pool.clone(),

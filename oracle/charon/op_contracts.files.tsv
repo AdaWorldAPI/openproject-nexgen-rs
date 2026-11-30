@@ -16,6 +16,6 @@ crates/op-contracts/src/work_packages/admission.rs	c5953aebfc57a9d7
 crates/op-contracts/src/work_packages/base.rs	d49041f764fa83da
 crates/op-contracts/src/work_packages/create.rs	abac469260a1a4a1
 crates/op-contracts/src/work_packages/delete.rs	7f8edd4ae0f59834
-crates/op-contracts/src/work_packages/generated_create_admission.rs	bb96eb2474e69214
+crates/op-contracts/src/work_packages/generated_create_admission.rs	00a608660b84d0f1
 crates/op-contracts/src/work_packages/mod.rs	1b6a3856b81b568a
 crates/op-contracts/src/work_packages/update.rs	2e63560c7255ef49

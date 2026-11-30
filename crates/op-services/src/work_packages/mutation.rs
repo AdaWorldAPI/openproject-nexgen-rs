@@ -219,7 +219,17 @@ pub trait MutationStore {
 /// What a delete additionally needs.
 #[allow(async_fn_in_trait)]
 pub trait DeleteStore: MutationStore {
-    async fn delete_wp(&self, id: Id) -> Result<(), StoreFailure>;
+    /// Run the whole delete (the advisory lock, the lookup and authorization reads, the DELETE) as
+    /// ONE unit of work: committed when it returns `Ok`, rolled back when it returns an error.
+    /// OpenProject's `WorkPackages::DeleteService < BaseServices::Delete < BaseContracted` runs
+    /// inside `Shared::ServiceContext#in_mutex_context` (an advisory lock on the work package
+    /// inside `ActiveRecord::Base.transaction`, `ActiveRecord::Rollback` on a failed result,
+    /// `app/services/shared/service_context.rb:34-52`) and the contract is validated before the
+    /// destroy (`app/services/base_services/base_contracted.rb:58-71`).
+    ///
+    /// A store with no transaction (a test fake) just deletes; [`PgMutationStore`] opens a real
+    /// transaction.
+    async fn delete_unit_of_work(&self, caller: &Caller, id: Id) -> Result<(), MutationError>;
 }
 
 /// What a create additionally needs: the facts Rails reads from the database to default what the
@@ -231,6 +241,10 @@ pub trait CreationStore: MutationStore {
     /// `project.enabled_types.first` (`app/models/projects/enabled_types.rb:34`,
     /// `Type.enabled_in`, `app/models/type.rb:101-103`, ordered by `position`, `type.rb:61`).
     async fn first_enabled_type(&self, project_id: Id) -> Result<Option<Id>, StoreFailure>;
+    /// Whether `type_id` is enabled in the project: `model.project.project_types.none? { |pt|
+    /// pt.type_id == model.type_id }` is the negation
+    /// (`app/contracts/work_packages/base_contract.rb:282-287`, `validate_enabled_type`).
+    async fn type_enabled(&self, project_id: Id, type_id: Id) -> Result<bool, StoreFailure>;
     /// `Status.default` (`app/models/status.rb:70-76`: the first row with `is_default`).
     async fn default_status(&self) -> Result<Option<Id>, StoreFailure>;
     /// `IssuePriority.active.default` (`app/models/issue_priority.rb`, `app/models/enumeration.rb:50,58-67`:
@@ -315,6 +329,7 @@ impl AuthorizedUpdate {
 #[derive(Debug)]
 pub struct AuthorizedDelete {
     existing: WorkPackageRow,
+    caller: Caller,
 }
 
 impl AuthorizedDelete {
@@ -323,7 +338,9 @@ impl AuthorizedDelete {
     }
 
     pub async fn commit<S: DeleteStore>(self, store: &S) -> Result<(), MutationError> {
-        Ok(store.delete_wp(self.existing.id).await?)
+        store
+            .delete_unit_of_work(&self.caller, self.existing.id)
+            .await
     }
 }
 
@@ -385,14 +402,27 @@ pub async fn authorize_update<S: MutationStore>(
 }
 
 /// Decide whether `caller` may delete work package `id` (`delete_work_packages` in the record's
-/// project).
+/// project: `WorkPackages::DeleteContract`, `delete_permission :delete_work_packages`,
+/// `app/contracts/work_packages/delete_contract.rb:31-33`, `DeleteContract#user_allowed`,
+/// `app/contracts/delete_contract.rb:41-47`).
+///
+/// Refuses the anonymous caller before any lookup, demo posture or not, like [`authorize_edit`]:
+/// a delete rewrites the totals and the schedule of the ancestors and successors, and journals
+/// them, which needs a user to attribute them to, and this schema has no `AnonymousUser` row
+/// (docs/decisions/0001-journaled-edits.md §2). The pages refuse it themselves as well.
 pub async fn authorize_delete<S: MutationStore>(
     store: &S,
     caller: &Caller,
     id: Id,
 ) -> Result<AuthorizedDelete, MutationError> {
+    if matches!(caller, Caller::Anonymous { .. }) {
+        return Err(MutationError::Unauthenticated);
+    }
     let existing = authorize_record(store, caller, id, DELETE_WORK_PACKAGES).await?;
-    Ok(AuthorizedDelete { existing })
+    Ok(AuthorizedDelete {
+        existing,
+        caller: caller.clone(),
+    })
 }
 
 /// Update work package `id`: authorize, then write.
@@ -546,6 +576,14 @@ pub async fn create_in<S: CreationStore>(
     // Defaults from trusted data. The defaulted type is handed to the service because the service
     // needs one; the defaulted status is not, because a default is not a submitted attribute.
     let mut params = params;
+    // `validate_enabled_type` (`base_contract.rb:282-287`): a submitted type that the project does
+    // not enable is `type_id: inclusion`. On a create `type_context_changed?` is always true (the
+    // type and the project are both new, `base_contract.rb:737-739`). A defaulted type is the
+    // project's first enabled type, so it passes by construction and is not asked again.
+    let type_not_enabled = match params.type_id {
+        Some(t) => !store.type_enabled(project_id, t).await?,
+        None => false,
+    };
     if params.type_id.is_none() {
         let first = store.first_enabled_type(project_id).await?;
         params.type_id = Some(first.ok_or_else(|| {
@@ -579,6 +617,9 @@ pub async fn create_in<S: CreationStore>(
         .call(params.clone());
     if result.is_failure() {
         let mut errors = result.errors().clone();
+        if type_not_enabled {
+            errors.add("type_id", "inclusion");
+        }
         if priority_id.is_none() {
             errors.add("priority", "blank");
         }
@@ -595,6 +636,14 @@ pub async fn create_in<S: CreationStore>(
         return Err(MutationError::Invalid(errors));
     }
     let entity = result.unwrap();
+    if type_not_enabled {
+        let mut errors = ValidationErrors::new();
+        errors.add("type_id", "inclusion");
+        if priority_id.is_none() {
+            errors.add("priority", "blank");
+        }
+        return Err(MutationError::Invalid(errors));
+    }
     let Some(priority_id) = priority_id else {
         let mut errors = ValidationErrors::new();
         errors.add("priority", "blank");
@@ -1017,10 +1066,8 @@ impl MutationStore for PgMutationStore {
 }
 
 impl DeleteStore for PgMutationStore {
-    async fn delete_wp(&self, id: Id) -> Result<(), StoreFailure> {
-        Ok(WorkPackageRepository::new(self.pool.clone())
-            .delete(id)
-            .await?)
+    async fn delete_unit_of_work(&self, caller: &Caller, id: Id) -> Result<(), MutationError> {
+        self.delete_then(caller, id, None).await
     }
 }
 
@@ -1033,6 +1080,14 @@ impl CreationStore for PgMutationStore {
             .find_by_login(login)
             .await?
             .map(|u| u.id))
+    }
+
+    async fn type_enabled(&self, project_id: Id, type_id: Id) -> Result<bool, StoreFailure> {
+        Ok(TypeRepository::new(self.pool.clone())
+            .find_by_project(project_id)
+            .await?
+            .iter()
+            .any(|t| t.id == type_id))
     }
 
     async fn first_enabled_type(&self, project_id: Id) -> Result<Option<Id>, StoreFailure> {
@@ -1170,6 +1225,39 @@ impl PgMutationStore {
 }
 
 impl PgMutationStore {
+    /// The production delete: one transaction around the advisory lock, the authorization reads
+    /// and the DELETE, committed only if all succeed (OpenProject:
+    /// `WorkPackages::DeleteService < BaseServices::Delete`, run by `in_mutex_context`,
+    /// `app/services/shared/service_context.rb:34-52`). `post_delete` is a statement that runs on
+    /// the same transaction after the DELETE (`None` is the production call); it exists so the
+    /// failure-after-the-delete case can be exercised through the real transaction code.
+    pub async fn delete_then(
+        &self,
+        caller: &Caller,
+        id: Id,
+        post_delete: Option<&str>,
+    ) -> Result<(), MutationError> {
+        let scope = PgCreateScope::begin(&self.pool).await?;
+        let mut out = scope.delete_in(caller, id).await;
+        if let (Ok(()), Some(sql)) = (&out, post_delete) {
+            if let Err(e) = scope.execute(sql).await {
+                out = Err(e.into());
+            }
+        }
+        match out {
+            Ok(()) => {
+                scope.commit().await?;
+                Ok(())
+            }
+            Err(e) => {
+                scope.rollback().await;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl PgMutationStore {
     /// The production update: one transaction around the advisory lock, the authorization reads,
     /// the UPDATE and the journal, committed only if all succeed (OpenProject:
     /// `WorkPackages::UpdateService < BaseServices::Update`, run by `in_mutex_context`,
@@ -1240,8 +1328,8 @@ struct LoadedRow {
 
 /// A create's or update's database scope: every read and the write run on ONE open transaction,
 /// so the authorization facts and the write are isolated together and a failure after the write
-/// leaves nothing behind. It is only ever built by [`PgMutationStore`]'s `create_then` and
-/// `update_then`, which commit or roll it back.
+/// leaves nothing behind. It is only ever built by [`PgMutationStore`]'s `create_then`,
+/// `update_then` and `delete_then`, which commit or roll it back.
 ///
 /// The queries repeat those of the repositories (`UserRepository::find_by_login`,
 /// `MemberRepository::find_by_project_and_user` + `RoleRepository::get_permissions`,
@@ -1791,6 +1879,25 @@ impl PgCreateScope {
         .map_err(|e| db_failure(e).into())
     }
 
+    /// The whole delete on the open transaction, in OpenProject's order: the advisory lock
+    /// (`mutex_on_WorkPackage_<id>`, as [`PgCreateScope::update_in`]), then the lookup and
+    /// authorization ([`authorize_delete`], which refuses an anonymous caller), then the DELETE
+    /// (`BaseServices::Delete#persist`, `app/services/base_services/delete.rb:37-46`).
+    pub async fn delete_in(&self, caller: &Caller, id: Id) -> Result<(), MutationError> {
+        self.lock_work_package(id).await?;
+        authorize_delete(self, caller, id).await?;
+        let mut tx = self.tx.lock().await;
+        let result = sqlx::query("DELETE FROM work_packages WHERE id = $1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_failure)?;
+        if result.rows_affected() == 0 {
+            return Err(MutationError::NotFound);
+        }
+        Ok(())
+    }
+
     async fn lock_work_package(&self, id: Id) -> Result<(), StoreFailure> {
         let mut tx = self.tx.lock().await;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -2280,6 +2387,13 @@ impl MutationStore for PgCreateScope {
     }
 }
 
+impl DeleteStore for PgCreateScope {
+    /// Already inside the unit of work.
+    async fn delete_unit_of_work(&self, caller: &Caller, id: Id) -> Result<(), MutationError> {
+        self.delete_in(caller, id).await
+    }
+}
+
 impl CreationStore for PgCreateScope {
     async fn author_id(&self, caller: &Caller) -> Result<Option<Id>, StoreFailure> {
         let Caller::Actor { login } = caller else {
@@ -2291,6 +2405,18 @@ impl CreationStore for PgCreateScope {
             .fetch_optional(&mut **tx)
             .await
             .map_err(db_failure)
+    }
+
+    async fn type_enabled(&self, project_id: Id, type_id: Id) -> Result<bool, StoreFailure> {
+        let mut tx = self.tx.lock().await;
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM projects_types WHERE project_id = $1 AND type_id = $2)",
+        )
+        .bind(project_id)
+        .bind(type_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(db_failure)
     }
 
     async fn first_enabled_type(&self, project_id: Id) -> Result<Option<Id>, StoreFailure> {
@@ -2462,6 +2588,10 @@ mod tests {
         inserts: Mutex<Vec<CreateWorkPackageDto>>,
         updates: Mutex<Vec<(Id, UpdateWorkPackageDto)>>,
         deletes: Mutex<Vec<Id>>,
+        /// What a delete unit of work committed (a `deletes` entry is only the statement).
+        committed_deletes: Mutex<Vec<Id>>,
+        /// Makes a delete unit of work fail after its DELETE, as `post_delete` does on Postgres.
+        fail_after_delete: bool,
         find_calls: AtomicUsize,
     }
 
@@ -2486,6 +2616,8 @@ mod tests {
                 inserts: Mutex::new(vec![]),
                 updates: Mutex::new(vec![]),
                 deletes: Mutex::new(vec![]),
+                committed_deletes: Mutex::new(vec![]),
+                fail_after_delete: false,
                 find_calls: AtomicUsize::new(0),
             }
         }
@@ -2540,8 +2672,15 @@ mod tests {
     }
 
     impl DeleteStore for Fake {
-        async fn delete_wp(&self, id: Id) -> Result<(), StoreFailure> {
+        /// Lock-free stand-in for [`PgCreateScope::delete_in`]: authorize, DELETE, and commit only
+        /// when nothing after the DELETE failed.
+        async fn delete_unit_of_work(&self, caller: &Caller, id: Id) -> Result<(), MutationError> {
+            authorize_delete(self, caller, id).await?;
             self.deletes.lock().unwrap().push(id);
+            if self.fail_after_delete {
+                return Err(MutationError::Store("failed after the delete".into()));
+            }
+            self.committed_deletes.lock().unwrap().push(id);
             Ok(())
         }
     }
@@ -2552,6 +2691,12 @@ mod tests {
                 Caller::Actor { .. } if self.provisioned => Some(USER_ID),
                 _ => None,
             })
+        }
+        async fn type_enabled(&self, project_id: Id, type_id: Id) -> Result<bool, StoreFailure> {
+            Ok(self
+                .enabled_types
+                .get(&project_id)
+                .is_some_and(|t| t.contains(&type_id)))
         }
         async fn first_enabled_type(&self, project_id: Id) -> Result<Option<Id>, StoreFailure> {
             Ok(self
@@ -2638,8 +2783,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_demo_anonymous_opt_in_neither_edits_nor_creates() {
+    async fn the_demo_anonymous_opt_in_neither_edits_creates_nor_deletes() {
         // docs/decisions/0001-journaled-edits.md §2: no anonymous edit, demo posture or not.
+        // The store would grant everything to an anonymous principal in the demo posture, so the
+        // refusal is the boundary's own.
         let store = Fake::new();
         let demo = Caller::Anonymous { allowed: true };
         assert!(matches!(
@@ -2656,6 +2803,45 @@ mod tests {
             Err(MutationError::Unauthenticated)
         ));
         assert!(store.inserts.lock().unwrap().is_empty());
+        // The authorize_delete step alone, then the whole delete: neither looks anything up.
+        let before = store.find_calls.load(Ordering::SeqCst);
+        assert!(matches!(
+            authorize_delete(&store, &demo, 100).await,
+            Err(MutationError::Unauthenticated)
+        ));
+        assert!(matches!(
+            delete(&store, &demo, 100).await,
+            Err(MutationError::Unauthenticated)
+        ));
+        assert_eq!(
+            store.find_calls.load(Ordering::SeqCst),
+            before,
+            "a delete is refused before any lookup"
+        );
+        assert!(store.deletes.lock().unwrap().is_empty());
+        assert_eq!(store.writes(), 0);
+    }
+
+    // ── delete: one unit of work ──────────────────────────────────────
+
+    #[tokio::test]
+    async fn a_delete_that_fails_after_the_delete_commits_nothing() {
+        // The store-level guarantee (rollback on a failure after the DELETE) is
+        // `PgMutationStore::delete_then`'s, which needs Postgres; this pins the boundary's side:
+        // the error reaches the caller and `delete` does not report success.
+        let mut store = Fake::new().member(MEMBER_PROJECT, &[DELETE_WORK_PACKAGES]);
+        store.fail_after_delete = true;
+        let out = delete(&store, &alice(), 100).await;
+        assert!(matches!(out, Err(MutationError::Store(_))), "{out:?}");
+        assert_eq!(*store.deletes.lock().unwrap(), vec![100], "the DELETE ran first");
+        assert!(
+            store.committed_deletes.lock().unwrap().is_empty(),
+            "a failure after the DELETE must not commit it"
+        );
+        // And the same call without the failure commits.
+        let ok = Fake::new().member(MEMBER_PROJECT, &[DELETE_WORK_PACKAGES]);
+        delete(&ok, &alice(), 100).await.unwrap();
+        assert_eq!(*ok.committed_deletes.lock().unwrap(), vec![100]);
     }
 
     // ── create ───────────────────────────────────────────────────────
@@ -2699,6 +2885,37 @@ mod tests {
         create(&store, &alice(), p).await.unwrap();
         let inserts = store.inserts.lock().unwrap();
         assert_eq!((inserts[0].type_id, inserts[0].status_id), (9, 2));
+    }
+
+    #[tokio::test]
+    async fn a_type_not_enabled_in_the_project_is_refused_with_inclusion_and_nothing_is_inserted() {
+        // `validate_enabled_type` (`base_contract.rb:282-287`): project 5 enables {7, 9}.
+        let store = Fake::new().member(MEMBER_PROJECT, &[ADD_WORK_PACKAGES]);
+        let mut p = new_wp(Some(MEMBER_PROJECT));
+        p.type_id = Some(8); // enabled in project 1 only
+        let r = create(&store, &alice(), p).await;
+        match r {
+            Err(MutationError::Invalid(errors)) => {
+                assert_eq!(
+                    errors.get("type_id").map(|v| v.as_slice()),
+                    Some(&["inclusion".to_string()][..]),
+                    "{errors:?}"
+                );
+            }
+            other => panic!("expected type_id: inclusion, got {other:?}"),
+        }
+        assert!(store.inserts.lock().unwrap().is_empty(), "nothing is inserted");
+        // An enabled type still creates ...
+        let mut p = new_wp(Some(MEMBER_PROJECT));
+        p.type_id = Some(9);
+        create(&store, &alice(), p).await.unwrap();
+        // ... and so does a blank type (the project's first enabled type).
+        create(&store, &alice(), new_wp(Some(MEMBER_PROJECT)))
+            .await
+            .unwrap();
+        let inserts = store.inserts.lock().unwrap();
+        assert_eq!(inserts.len(), 2);
+        assert_eq!((inserts[0].type_id, inserts[1].type_id), (9, 7));
     }
 
     #[tokio::test]
