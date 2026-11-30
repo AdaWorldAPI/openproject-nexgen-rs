@@ -4,9 +4,12 @@
 # =============================================================================
 # Stage 1: Build
 # =============================================================================
-# Toolchain MUST match rust-toolchain.toml (1.99.0);
-# an older base (this was pinned at 1.85) fails the build outright.
-FROM rust:1.99.0-slim-bookworm AS builder
+# The toolchain comes from rust-toolchain.toml (1.100.1), copied below: rustup in
+# the base image installs that exact channel on the first cargo call, so the
+# build follows the pin even while no `rust:1.100.1-*` image is published (the
+# newest official image is 1.100.0). The base only needs to be close enough
+# that the install is small.
+FROM rust:1.100-slim-bookworm AS builder
 
 # Install build dependencies. `git` lets cargo fetch the AdaWorldAPI git
 # dependencies (OGAR, a2ui-rs, lance-graph, ndarray, ...) with the system git
@@ -31,7 +34,7 @@ WORKDIR /app
 # There is no Cargo.lock in the repository (it is gitignored on purpose: the
 # workspace compiles from the latest resolution, commit 27f2c1b), so only
 # Cargo.toml is copied. Copying Cargo.lock would fail on a fresh clone.
-COPY Cargo.toml ./
+COPY Cargo.toml rust-toolchain.toml ./
 COPY crates/ crates/
 
 # SQLx is used in *offline* mode (no DB reachable at build time). The query
