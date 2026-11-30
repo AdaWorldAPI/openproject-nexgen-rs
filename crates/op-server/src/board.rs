@@ -2138,6 +2138,28 @@ struct WpListNames<'a> {
     types: &'a [TypeRow],
     users: &'a [UserRow],
     projects: &'a [ProjectRow],
+    priorities: &'a [PriorityRow],
+}
+
+/// The owned lookup tables behind a [`WpListNames`].
+struct WpListTables {
+    statuses: Vec<StatusRow>,
+    types: Vec<TypeRow>,
+    users: Vec<UserRow>,
+    projects: Vec<ProjectRow>,
+    priorities: Vec<PriorityRow>,
+}
+
+impl WpListTables {
+    fn names(&self) -> WpListNames<'_> {
+        WpListNames {
+            statuses: &self.statuses,
+            types: &self.types,
+            users: &self.users,
+            projects: &self.projects,
+            priorities: &self.priorities,
+        }
+    }
 }
 
 /// Every row of a paged `find_all`, page by page until a short page: a lookup
@@ -2165,9 +2187,7 @@ where
     clippy::result_large_err,
     reason = "the Err is the ready-to-send error page, returned straight to the handler"
 )]
-async fn wp_list_names(
-    pool: &sqlx::PgPool,
-) -> Result<(Vec<StatusRow>, Vec<TypeRow>, Vec<UserRow>, Vec<ProjectRow>), Response> {
+async fn wp_list_names(pool: &sqlx::PgPool) -> Result<WpListTables, Response> {
     let statuses_repo = StatusRepository::new(pool.clone());
     let statuses = all_pages(|l, o| statuses_repo.find_all(l, o))
         .await
@@ -2184,11 +2204,28 @@ async fn wp_list_names(
     let projects = all_pages(|l, o| projects_repo.find_all(l, o))
         .await
         .map_err(internal_error)?;
-    Ok((statuses, types, users, projects))
+    let priorities_repo = PriorityRepository::new(pool.clone());
+    let priorities = all_pages(|l, o| priorities_repo.find_all(l, o))
+        .await
+        .map_err(internal_error)?;
+    Ok(WpListTables {
+        statuses,
+        types,
+        users,
+        projects,
+        priorities,
+    })
+}
+
+/// The `?open=` work-package id of a list request, if it parses.
+fn open_param(query: &HashMap<String, String>) -> Option<i64> {
+    query.get("open")?.parse().ok()
 }
 
 /// GET `/work_packages` — the global work-package list. OpenProject's default
-/// query: every work package whose status is not closed, newest first.
+/// query: every work package whose status is not closed, newest first. Laid out
+/// as the dual page: the projects as folders on the left, the selected work
+/// package (or a status overview) on the right.
 pub async fn work_package_list(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
@@ -2196,7 +2233,7 @@ pub async fn work_package_list(
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Work packages", "the work package list").into_response();
     };
-    let (statuses, types, users, projects) = match wp_list_names(&pool).await {
+    let tables = match wp_list_names(&pool).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -2208,26 +2245,30 @@ pub async fn work_package_list(
         Ok(page) => page,
         Err(e) => return internal_error(e),
     };
-    let names = WpListNames {
-        statuses: &statuses,
-        types: &types,
-        users: &users,
-        projects: &projects,
+    let names = tables.names();
+    let scope = WpNavScope {
+        base_href: "/work_packages",
+        only_project: None,
     };
-    let fragment = format!(
-        "{}{}",
-        render_wp_list(&page.items, &names, true, sort_order(&query, "subject")),
+    let open = open_param(&query);
+    let sort = sort_order(&query, "subject");
+    let one = format!(
+        "{BREADCRUMB}{}{}",
+        render_wp_navigator(&page.items, &names, &scope, open, sort),
         truncation_note(page.items.len(), page.total)
     );
-    Html(page_shell_at(
+    let two = render_wp_preview(&page.items, &names, open);
+    Html(page_shell_duo_at(
         "/work_packages",
         "Work packages",
-        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+        &one,
+        &two,
     ))
     .into_response()
 }
 
-/// GET `/projects/:id/work_packages` — one project's open work packages.
+/// GET `/projects/:id/work_packages` — one project's open work packages, as
+/// the dual page with that project's folder open.
 pub async fn project_work_package_list(
     Path(id): Path<i64>,
     State(state): State<Arc<AppState>>,
@@ -2244,7 +2285,7 @@ pub async fn project_work_package_list(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let (statuses, types, users, projects) = match wp_list_names(&pool).await {
+    let tables = match wp_list_names(&pool).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
@@ -2256,27 +2297,303 @@ pub async fn project_work_package_list(
         Err(e) => return internal_error(e),
     };
 
-    let names = WpListNames {
-        statuses: &statuses,
-        types: &types,
-        users: &users,
-        projects: &projects,
+    let names = tables.names();
+    let base_href = format!("/projects/{id}/work_packages");
+    let scope = WpNavScope {
+        base_href: &base_href,
+        only_project: Some(id),
     };
-    let fragment = format!(
-        "{}{}",
-        render_wp_list(&page.items, &names, false, sort_order(&query, "subject")),
-        truncation_note(page.items.len(), page.total)
-    );
+    let open = open_param(&query);
+    let sort = sort_order(&query, "subject");
     let heading = format!(
         "<p class=\"breadcrumb\"><a href=\"/projects/{id}\">← {}</a></p>",
         esc(&project.name)
     );
-    Html(page_shell_at(
+    let one = format!(
+        "{heading}{}{}",
+        render_wp_navigator(&page.items, &names, &scope, open, sort),
+        truncation_note(page.items.len(), page.total)
+    );
+    let two = render_wp_preview(&page.items, &names, open);
+    Html(page_shell_duo_at(
         "/projects",
         &format!("Work packages — {}", esc(&project.name)),
-        &format!("{heading}<main>{fragment}</main>"),
+        &one,
+        &two,
     ))
     .into_response()
+}
+
+/// The list's data rule, shared by every renderer over a list's rows: only the
+/// packages whose status is not closed, newest id first, or by subject when
+/// `subject_order` asks.
+fn open_sorted<'a>(
+    wps: &'a [op_db::work_packages::WorkPackageRow],
+    names: &WpListNames<'_>,
+    subject_order: Option<bool>,
+) -> Vec<&'a op_db::work_packages::WorkPackageRow> {
+    let closed: std::collections::HashSet<i64> = names
+        .statuses
+        .iter()
+        .filter(|s| s.is_closed)
+        .map(|s| s.id)
+        .collect();
+    let mut open: Vec<&op_db::work_packages::WorkPackageRow> = wps
+        .iter()
+        .filter(|w| !closed.contains(&w.status_id))
+        .collect();
+    open.sort_by_key(|w| std::cmp::Reverse(w.id));
+    if let Some(asc) = subject_order {
+        sort_by_text(&mut open, asc, |w| w.subject.clone());
+    }
+    open
+}
+
+/// Where a navigator's links point and which projects it lists.
+struct WpNavScope<'a> {
+    /// The list route, e.g. `/work_packages`; links add `?open=…[&sort=…]`.
+    base_href: &'a str,
+    /// `Some(id)`: only that project's folder (the per-project list).
+    only_project: Option<i64>,
+}
+
+/// The `?open=…[&sort=…]` link to select work package `id` on `scope`'s list,
+/// keeping the list's sort order.
+fn wp_nav_href(scope: &WpNavScope<'_>, id: i64, sort: Option<bool>) -> String {
+    let sort = match sort {
+        Some(true) => "&sort=subject:asc",
+        Some(false) => "&sort=subject:desc",
+        None => "",
+    };
+    format!("{}?open={id}{sort}", scope.base_href)
+}
+
+/// Render the left pane (pure — no DB access): each project is a folder (📂
+/// when it holds the selected work package or is the only project listed, 📁
+/// otherwise) with its open work packages beneath, as a tree by `parent_id`.
+/// A work package whose parent is not among the rows of its project is a root.
+/// Rows follow [`open_sorted`]'s order at every level.
+fn render_wp_navigator(
+    wps: &[op_db::work_packages::WorkPackageRow],
+    names: &WpListNames<'_>,
+    scope: &WpNavScope<'_>,
+    open: Option<i64>,
+    sort: Option<bool>,
+) -> String {
+    let rows = open_sorted(wps, names, sort);
+    let selected_project =
+        open.and_then(|id| rows.iter().find(|w| w.id == id).map(|w| w.project_id));
+
+    // Folders: every known project (or only the scoped one), plus any project id
+    // a row names that the lookup does not hold.
+    let mut folders: Vec<(i64, String)> = names
+        .projects
+        .iter()
+        .map(|p| (p.id, p.name.clone()))
+        .collect();
+    for w in &rows {
+        if !folders.iter().any(|(id, _)| *id == w.project_id) {
+            folders.push((w.project_id, format!("#{}", w.project_id)));
+        }
+    }
+    if let Some(only) = scope.only_project {
+        folders.retain(|(id, _)| *id == only);
+        if folders.is_empty() {
+            folders.push((only, format!("#{only}")));
+        }
+    }
+    sort_by_text(&mut folders, true, |f| f.1.clone());
+
+    let mut html = String::from("<ul class=\"wp-nav\" data-wp-nav=\"folders\">");
+    for (project_id, name) in &folders {
+        let members: Vec<&op_db::work_packages::WorkPackageRow> = rows
+            .iter()
+            .copied()
+            .filter(|w| w.project_id == *project_id)
+            .collect();
+        let is_open =
+            scope.only_project == Some(*project_id) || selected_project == Some(*project_id);
+        html.push_str(&format!(
+            "<li class=\"wp-folder\" data-project=\"{project_id}\"><span class=\"wp-folder-name\">{} {}</span>",
+            if is_open { "📂" } else { "📁" },
+            esc(name)
+        ));
+        if !members.is_empty() {
+            html.push_str("<ul>");
+            wp_nav_tree(&members, open, scope, sort, &mut html);
+            html.push_str("</ul>");
+        }
+        html.push_str("</li>");
+    }
+    html.push_str("</ul>");
+    html
+}
+
+/// The tree of one project's `members` (already ordered): roots first, each
+/// followed by its children, one `<li>` per work package at `data-depth`.
+fn wp_nav_tree(
+    members: &[&op_db::work_packages::WorkPackageRow],
+    open: Option<i64>,
+    scope: &WpNavScope<'_>,
+    sort: Option<bool>,
+    html: &mut String,
+) {
+    let ids: std::collections::HashSet<i64> = members.iter().map(|w| w.id).collect();
+    let visited: std::cell::RefCell<std::collections::HashSet<i64>> = std::cell::RefCell::default();
+
+    // An item contains the selection when it is the selected one or an ancestor.
+    let contains_selected = |start: i64| -> bool {
+        let Some(sel) = open else { return false };
+        let mut cur = Some(sel);
+        let mut hops = 0;
+        while let Some(id) = cur {
+            if id == start {
+                return true;
+            }
+            hops += 1;
+            if hops > members.len() {
+                return false;
+            }
+            cur = members
+                .iter()
+                .find(|w| w.id == id)
+                .and_then(|w| w.parent_id)
+                .filter(|p| ids.contains(p));
+        }
+        false
+    };
+
+    // Depth-first with an explicit stack, so a deep or cyclic chain cannot
+    // overflow the call stack.
+    let push_tree = |root: &op_db::work_packages::WorkPackageRow, html: &mut String| {
+        let mut stack: Vec<(&op_db::work_packages::WorkPackageRow, usize)> = vec![(root, 0)];
+        while let Some((w, depth)) = stack.pop() {
+            if !visited.borrow_mut().insert(w.id) {
+                continue;
+            }
+            let children: Vec<&op_db::work_packages::WorkPackageRow> = members
+                .iter()
+                .copied()
+                .filter(|c| c.parent_id == Some(w.id) && !visited.borrow().contains(&c.id))
+                .collect();
+            let selected = open == Some(w.id);
+            let icon = if children.is_empty() {
+                "📄"
+            } else if contains_selected(w.id) {
+                "📂"
+            } else {
+                "📁"
+            };
+            let current = if selected {
+                " aria-current=\"true\""
+            } else {
+                ""
+            };
+            html.push_str(&format!(
+                "<li class=\"wp-item\" data-depth=\"{depth}\" style=\"padding-left: {}rem\"><a href=\"{}\"{current}>{icon} #{} {}</a></li>",
+                depth as f32 * 1.25,
+                wp_nav_href(scope, w.id, sort),
+                w.id,
+                esc(&w.subject)
+            ));
+            // Reverse so the first child is popped (and printed) first.
+            for c in children.into_iter().rev() {
+                stack.push((c, depth + 1));
+            }
+        }
+    };
+
+    for w in members {
+        let is_root = w.parent_id.is_none_or(|p| !ids.contains(&p));
+        if is_root {
+            push_tree(w, html);
+        }
+    }
+    // Rows only reachable through a parent cycle: show them as roots rather
+    // than dropping work packages.
+    for w in members {
+        if !visited.borrow().contains(&w.id) {
+            push_tree(w, html);
+        }
+    }
+}
+
+/// Render the right pane (pure): the selected work package's details with a link
+/// to its own page, or, when nothing in the list is selected (no `open`, or an id
+/// outside the list), one row per open status with the number of work packages
+/// the list holds in it.
+fn render_wp_preview(
+    wps: &[op_db::work_packages::WorkPackageRow],
+    names: &WpListNames<'_>,
+    open: Option<i64>,
+) -> String {
+    let rows = open_sorted(wps, names, None);
+    if let Some(wp) = open.and_then(|id| rows.iter().find(|w| w.id == id)) {
+        let status = names.statuses.iter().find(|s| s.id == wp.status_id);
+        let project = names.projects.iter().find(|p| p.id == wp.project_id);
+        let ty = names.types.iter().find(|t| t.id == wp.type_id);
+        let priority = wp
+            .priority_id
+            .map(|pid| {
+                names
+                    .priorities
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map_or_else(|| format!("#{pid}"), |p| p.name.clone())
+            })
+            .unwrap_or_else(|| "—".to_string());
+        let user = |uid: i64| {
+            names
+                .users
+                .iter()
+                .find(|u| u.id == uid)
+                .map_or_else(|| format!("#{uid}"), |u| u.full_name())
+        };
+        let assignee = wp.assigned_to_id.map_or_else(|| "—".to_string(), user);
+        let detail = render_wp_detail(
+            wp,
+            &status.map_or_else(|| format!("#{}", wp.status_id), |s| s.name.clone()),
+            &project.map_or_else(|| format!("#{}", wp.project_id), |p| p.name.clone()),
+            &ty.map_or_else(|| format!("#{}", wp.type_id), |t| t.name.clone()),
+            &priority,
+            &user(wp.author_id),
+            &assignee,
+        );
+        return format!(
+            "<div class=\"wp-preview\" data-wp-preview=\"detail\">{detail}<p><a href=\"/work_packages/{}\">Open full page</a></p></div>",
+            wp.id
+        );
+    }
+
+    let mut open_statuses: Vec<&StatusRow> =
+        names.statuses.iter().filter(|s| !s.is_closed).collect();
+    open_statuses.sort_by_key(|s| (s.position, s.id));
+    let mut lines = String::new();
+    for s in &open_statuses {
+        let n = rows.iter().filter(|w| w.status_id == s.id).count();
+        lines.push_str(&format!(
+            "<tr data-status=\"{}\"><th scope=\"row\">{}</th><td>{n}</td></tr>",
+            s.id,
+            esc(&s.name)
+        ));
+    }
+    // Statuses the lookup does not hold still count, so the rows add up to the list.
+    let mut unknown: Vec<i64> = rows
+        .iter()
+        .map(|w| w.status_id)
+        .filter(|id| !names.statuses.iter().any(|s| s.id == *id))
+        .collect();
+    unknown.sort_unstable();
+    unknown.dedup();
+    for id in unknown {
+        let n = rows.iter().filter(|w| w.status_id == id).count();
+        lines.push_str(&format!(
+            "<tr data-status=\"{id}\"><th scope=\"row\">#{id}</th><td>{n}</td></tr>"
+        ));
+    }
+    format!(
+        "<div class=\"wp-preview\" data-wp-preview=\"overview\"><h2>Open work packages by status</h2><table class=\"wp-status-overview\"><tbody>{lines}</tbody></table></div>"
+    )
 }
 
 /// How many work packages one list page shows: the newest open ones.
@@ -2296,6 +2613,13 @@ fn truncation_note(shown: usize, total: i64) -> String {
 /// `subject_order` asks. Columns: ID, Subject, Type, Status, Assignee, then
 /// Project (only when `with_project`; a per-project list already names it) and
 /// Updated.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the list routes render the dual page; the column table stays for its own tests"
+    )
+)]
 fn render_wp_list(
     wps: &[op_db::work_packages::WorkPackageRow],
     names: &WpListNames<'_>,
@@ -2314,12 +2638,6 @@ fn render_wp_list(
         updated: String,
     }
 
-    let closed: std::collections::HashSet<i64> = names
-        .statuses
-        .iter()
-        .filter(|s| s.is_closed)
-        .map(|s| s.id)
-        .collect();
     let status_names: HashMap<i64, &str> = names
         .statuses
         .iter()
@@ -2338,14 +2656,7 @@ fn render_wp_list(
         .map(|p| (p.id, p.name.as_str()))
         .collect();
 
-    let mut open: Vec<&op_db::work_packages::WorkPackageRow> = wps
-        .iter()
-        .filter(|w| !closed.contains(&w.status_id))
-        .collect();
-    open.sort_by_key(|w| std::cmp::Reverse(w.id));
-    if let Some(asc) = subject_order {
-        sort_by_text(&mut open, asc, |w| w.subject.clone());
-    }
+    let open = open_sorted(wps, names, subject_order);
 
     let owned: Vec<ListRow> = open
         .iter()
@@ -3085,7 +3396,7 @@ fn body_grid_css(regions: &WideFieldMask) -> String {
 const PHONE_CSS: &str = "  @media (max-width: 640px) { .a2-body, .a2-body.mode-main-wide { display: block; } \
      aside.sidemenu-region { min-height: 0; padding: 0.25rem 0; } aside.sidemenu-region.rightmenu { display: none; } \
      .sidemenu-primary { display: flex; flex-wrap: wrap; } .sidemenu-primary a { padding: 0.4rem 0.75rem; } \
-     nav.topnav { flex-wrap: wrap; } }\n";
+     nav.topnav { flex-wrap: wrap; } .a2-duo { display: block; } .plane + .plane { border-left: none; } }\n";
 
 /// [`page_shell`] with an explicit region mask. Layer-0 region composition:
 /// which chrome regions render is a masked ClassView (crate::layout). The
@@ -3104,6 +3415,41 @@ fn page_shell_with_at(
     body_html: &str,
     regions: &WideFieldMask,
 ) -> String {
+    page_shell_core(current, title, body_html, regions, false)
+}
+
+/// The dual page: the center zone is [`a2ui_layout`]'s two-pane `.a2-duo`
+/// (at 1920px: 210 | 820 | 820 | 70) holding `plane_one` and `plane_two`, and
+/// the right zone is the 70px rail (`data-region="rail"`, empty for now).
+fn page_shell_duo_at(current: &str, title: &str, plane_one: &str, plane_two: &str) -> String {
+    let planes = format!(
+        "<div class=\"plane\" data-plane=\"1\">{plane_one}</div>\
+         <div class=\"plane\" data-plane=\"2\">{plane_two}</div>"
+    );
+    page_shell_core(
+        current,
+        title,
+        &planes,
+        &layout::default_region_mask(),
+        true,
+    )
+}
+
+fn page_shell_core(
+    current: &str,
+    title: &str,
+    body_html: &str,
+    regions: &WideFieldMask,
+    duo: bool,
+) -> String {
+    let (center_class, rail_attr) = if duo {
+        (
+            format!("{} a2-duo", Region::Center.marker()),
+            " data-region=\"rail\"",
+        )
+    } else {
+        (Region::Center.marker().to_string(), "")
+    };
     let header_region = if layout::region_on(regions, "header") {
         format!(
             "<nav class=\"{} topnav\">{}{}</nav>",
@@ -3123,9 +3469,10 @@ fn page_shell_with_at(
     } else {
         String::new()
     };
-    let right_menu_region = if layout::region_on(regions, "right_menu") {
+    // The dual page always carries its 70px rail: the grid has the column either way.
+    let right_menu_region = if duo || layout::region_on(regions, "right_menu") {
         format!(
-            "<aside class=\"{} sidemenu-region rightmenu\"></aside>",
+            "<aside class=\"{} sidemenu-region rightmenu\"{rail_attr}></aside>",
             Region::RightPanel.marker()
         )
     } else {
@@ -3174,6 +3521,15 @@ fn page_shell_with_at(
   header h1 {{ margin: 0 0 0.25rem; font-size: 1.35rem; }}
   header p {{ margin: 0; font-size: 0.85rem; opacity: 0.85; }}
   main {{ padding: 1.25rem; overflow-x: auto; }}
+  .plane {{ padding: 1.25rem; overflow-x: auto; min-width: 0; }}
+  .plane + .plane {{ border-left: 1px solid var(--brand-border); }}
+  ul.wp-nav, ul.wp-nav ul {{ list-style: none; margin: 0; padding: 0; }}
+  ul.wp-nav li.wp-folder {{ margin-bottom: 0.5rem; }}
+  ul.wp-nav .wp-folder-name {{ font-weight: 700; }}
+  ul.wp-nav li.wp-item a {{ display: block; padding: 0.2rem 0.4rem; border-radius: var(--brand-radius-sm); }}
+  ul.wp-nav li.wp-item a[aria-current="true"] {{ background: var(--brand-subtle-bg); box-shadow: inset 3px 0 0 var(--brand-accent); font-weight: 600; }}
+  table.wp-status-overview {{ border-collapse: collapse; }}
+  table.wp-status-overview th, table.wp-status-overview td {{ text-align: left; padding: 0.3rem 0.75rem; border-top: 1px solid var(--brand-border); }}
   .empty {{ padding: 3rem 1rem; text-align: center; color: var(--brand-muted); }}
   .breadcrumb {{ margin: 0; padding: 0.6rem 1.25rem 0; font-size: 0.85rem; }}
   .breadcrumb .edit-link {{ margin-left: 0.25rem; }}
@@ -3263,7 +3619,7 @@ fn page_shell_with_at(
         phone_css = PHONE_CSS,
         brand_vars = crate::brand::current().css_vars(),
         mode = LayoutMode::MainWide.class(),
-        center = Region::Center.marker(),
+        center = center_class,
         header = header_region,
         left_menu = left_menu_region,
         right_menu = right_menu_region,
@@ -3604,8 +3960,233 @@ mod tests {
             types: &types,
             users: &users,
             projects: &projects,
+            priorities: &[],
         };
         render_wp_list(wps, &names, with_project, sort)
+    }
+
+    /// The dual-page fixture: statuses New (1), In progress (3) and Closed (2),
+    /// projects Alpha (11) and Nexgen (10).
+    fn dual_tables() -> WpListTables {
+        let (mut statuses, types, users, mut projects) = list_fixture();
+        statuses.push(status(3, "In progress", 3));
+        projects.push(project(11, "Alpha"));
+        WpListTables {
+            statuses,
+            types,
+            users,
+            projects,
+            priorities: vec![],
+        }
+    }
+
+    /// The two planes of the global list for `wps`, as the handler builds them.
+    fn dual_planes(
+        wps: &[op_db::work_packages::WorkPackageRow],
+        scope: &WpNavScope<'_>,
+        open: Option<i64>,
+        sort: Option<bool>,
+    ) -> (String, String) {
+        let tables = dual_tables();
+        let names = tables.names();
+        (
+            render_wp_navigator(wps, &names, scope, open, sort),
+            render_wp_preview(wps, &names, open),
+        )
+    }
+
+    const GLOBAL: WpNavScope<'static> = WpNavScope {
+        base_href: "/work_packages",
+        only_project: None,
+    };
+
+    fn dual_rows() -> Vec<op_db::work_packages::WorkPackageRow> {
+        let mut child = work_package(103, "Child task", 10, 3, 0);
+        child.parent_id = Some(101);
+        vec![
+            work_package(101, "Parent task", 10, 1, 0),
+            work_package(102, "Alpha task", 11, 1, 0),
+            child,
+            work_package(104, "Finished task", 10, 2, 100),
+        ]
+    }
+
+    /// The page body is the shared two-pane centre: `.a2-duo` holding exactly two
+    /// planes, and the 70px rail aside beside it.
+    #[test]
+    fn the_dual_page_has_an_a2_duo_centre_with_two_planes_and_the_rail() {
+        let html = page_shell_duo_at("/work_packages", "t", "<p>one</p>", "<p>two</p>");
+        assert!(
+            html.contains("<div class=\"region-center a2-duo\">"),
+            "{html}"
+        );
+        assert_eq!(html.matches("class=\"plane\"").count(), 2, "{html}");
+        assert!(html.contains("data-plane=\"1\"><p>one</p>"), "{html}");
+        assert!(html.contains("data-plane=\"2\"><p>two</p>"), "{html}");
+        assert!(
+            html.contains("region-right_panel sidemenu-region rightmenu\" data-region=\"rail\""),
+            "{html}"
+        );
+        assert!(html.contains("<div class=\"a2-body mode-main-wide\">"));
+        // A plain page stays a single-centre page.
+        let plain = page_shell("t", "<p>x</p>");
+        assert!(!plain.contains("a2-duo\""), "{plain}");
+        assert!(!plain.contains("data-region=\"rail\""), "{plain}");
+    }
+
+    /// Projects are folders: the one holding the selected work package is open
+    /// (📂), the others closed (📁). Without a selection none is open.
+    #[test]
+    fn projects_render_as_folders_and_the_selected_one_is_open() {
+        let rows = dual_rows();
+        let (nav, _) = dual_planes(&rows, &GLOBAL, Some(102), None);
+        assert!(nav.contains("📂 Alpha"), "{nav}");
+        assert!(nav.contains("📁 Nexgen"), "{nav}");
+        let (none, _) = dual_planes(&rows, &GLOBAL, None, None);
+        assert!(
+            none.contains("📁 Alpha") && none.contains("📁 Nexgen"),
+            "{none}"
+        );
+        assert!(
+            !none.contains("📂 Alpha") && !none.contains("📂 Nexgen"),
+            "{none}"
+        );
+        // The per-project list has its one folder open.
+        let scoped = WpNavScope {
+            base_href: "/projects/10/work_packages",
+            only_project: Some(10),
+        };
+        let (own, _) = dual_planes(&rows, &scoped, None, None);
+        assert!(own.contains("📂 Nexgen") && !own.contains("Alpha"), "{own}");
+    }
+
+    /// A child work package is nested under its parent (deeper `data-depth`,
+    /// listed right after it); a closed work package is not listed at all.
+    #[test]
+    fn a_child_work_package_is_nested_under_its_parent() {
+        let (nav, _) = dual_planes(&dual_rows(), &GLOBAL, None, None);
+        let parent = nav.find("#101 Parent task").expect("parent listed");
+        let child = nav.find("#103 Child task").expect("child listed");
+        assert!(parent < child, "{nav}");
+        assert!(nav.contains("data-depth=\"0\" style=\"padding-left: 0rem\"><a href=\"/work_packages?open=101\">📁 #101"), "{nav}");
+        assert!(nav.contains("data-depth=\"1\" style=\"padding-left: 1.25rem\"><a href=\"/work_packages?open=103\">📄 #103"), "{nav}");
+        // The child sits between its parent and the next root, not after Alpha's.
+        let other = nav.find("#102 Alpha task").expect("other listed");
+        assert!(child < other || other < parent, "{nav}");
+        assert!(!nav.contains("Finished task"), "{nav}");
+        // A parent outside the list (closed, other project) makes the child a root.
+        let mut orphan = work_package(105, "Orphan", 10, 1, 0);
+        orphan.parent_id = Some(104);
+        let (nav, _) = dual_planes(&[orphan], &GLOBAL, None, None);
+        assert!(nav.contains("data-depth=\"0\""), "{nav}");
+    }
+
+    /// `?open=<id>` puts that work package's detail in the right pane and marks
+    /// its row; the right pane links to the full page.
+    #[test]
+    fn open_selects_the_row_and_shows_its_detail() {
+        let (nav, preview) = dual_planes(&dual_rows(), &GLOBAL, Some(101), None);
+        assert_eq!(nav.matches("aria-current=\"true\"").count(), 1, "{nav}");
+        let marked = nav.find("aria-current=\"true\"").unwrap();
+        assert!(
+            nav[marked..].starts_with("aria-current=\"true\">📂 #101"),
+            "{nav}"
+        );
+        assert!(preview.contains("data-wp-preview=\"detail\""), "{preview}");
+        assert!(preview.contains("Parent task"), "{preview}");
+        assert!(
+            preview.contains("<a href=\"/work_packages/101\">Open full page</a>"),
+            "{preview}"
+        );
+    }
+
+    /// With nothing selected the right pane counts the open work packages per
+    /// open status (the closed status has no row).
+    #[test]
+    fn without_open_the_right_pane_counts_work_packages_per_status() {
+        let (nav, preview) = dual_planes(&dual_rows(), &GLOBAL, None, None);
+        assert!(!nav.contains("aria-current"), "{nav}");
+        assert!(
+            preview.contains("data-wp-preview=\"overview\""),
+            "{preview}"
+        );
+        assert!(
+            preview.contains("<tr data-status=\"1\"><th scope=\"row\">New</th><td>2</td></tr>"),
+            "{preview}"
+        );
+        assert!(
+            preview.contains(
+                "<tr data-status=\"3\"><th scope=\"row\">In progress</th><td>1</td></tr>"
+            ),
+            "{preview}"
+        );
+        assert!(!preview.contains("Closed"), "{preview}");
+    }
+
+    /// An `open` id that is not in the list (unknown, closed, other project) is
+    /// not selected: the overview shows and nothing is marked.
+    #[test]
+    fn an_open_id_outside_the_list_shows_the_overview() {
+        for outside in [999, 104] {
+            let (nav, preview) = dual_planes(&dual_rows(), &GLOBAL, Some(outside), None);
+            assert!(!nav.contains("aria-current"), "{nav}");
+            assert!(
+                preview.contains("data-wp-preview=\"overview\""),
+                "{preview}"
+            );
+        }
+        assert_eq!(
+            open_param(&HashMap::from([("open".into(), "x".into())])),
+            None
+        );
+        assert_eq!(
+            open_param(&HashMap::from([("open".into(), "7".into())])),
+            Some(7)
+        );
+    }
+
+    /// Every item link selects with `open=` and keeps the list's `sort`.
+    #[test]
+    fn navigator_links_carry_open_and_preserve_the_sort() {
+        let rows = dual_rows();
+        let (asc, _) = dual_planes(&rows, &GLOBAL, None, Some(true));
+        assert!(
+            asc.contains("href=\"/work_packages?open=102&sort=subject:asc\""),
+            "{asc}"
+        );
+        assert!(
+            asc.contains("href=\"/work_packages?open=103&sort=subject:asc\""),
+            "{asc}"
+        );
+        let (desc, _) = dual_planes(&rows, &GLOBAL, None, Some(false));
+        assert!(
+            desc.contains("href=\"/work_packages?open=102&sort=subject:desc\""),
+            "{desc}"
+        );
+        let (plain, _) = dual_planes(&rows, &GLOBAL, None, None);
+        assert!(!plain.contains("sort="), "{plain}");
+        let scoped = WpNavScope {
+            base_href: "/projects/10/work_packages",
+            only_project: Some(10),
+        };
+        let (own, _) = dual_planes(&rows, &scoped, None, Some(true));
+        assert!(
+            own.contains("href=\"/projects/10/work_packages?open=101&sort=subject:asc\""),
+            "{own}"
+        );
+    }
+
+    /// At phone width the two panes stack, and the rule follows the theme rules.
+    #[test]
+    fn the_phone_rules_stack_the_duo_panes_after_the_theme() {
+        let html = page_shell_duo_at("/work_packages", "t", "a", "b");
+        let at = html.find("@media (max-width: 640px)").expect("phone rule");
+        let phone = &html[at..at + html[at..].find("}\n").expect("rule ends") + 1];
+        assert!(phone.contains(".a2-duo { display: block; }"), "{phone}");
+        let theme = html
+            .find(".plane + .plane { border-left: 1px solid")
+            .expect("theme rule");
+        assert!(at > theme, "the phone rule must follow the theme rules");
     }
 
     /// The default query is "all open": a package in a closed status is absent.
