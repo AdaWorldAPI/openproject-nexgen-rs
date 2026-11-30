@@ -358,7 +358,10 @@ fn build_router_with(
         // board's own cards/links — distinct from the JSON `/api/v3/...`
         // surface owned by op-api below.
         .route("/work_packages/new", get(board::work_package_new_form))
-        .route("/work_packages", post(board::work_package_create))
+        .route(
+            "/work_packages",
+            get(board::work_package_list).post(board::work_package_create),
+        )
         .route("/work_packages/:id", get(board::work_package_detail))
         .route(
             "/work_packages/:id/delete",
@@ -370,6 +373,10 @@ fn build_router_with(
         )
         .route("/projects", get(board::project_index))
         .route("/projects/:id", get(board::project_detail))
+        .route(
+            "/projects/:id/work_packages",
+            get(board::project_work_package_list),
+        )
         .route("/statuses", get(board::desk_views::statuses_list))
         .route("/statuses/:id", get(board::desk_views::statuses_detail))
         .route("/types", get(board::desk_views::types_list))

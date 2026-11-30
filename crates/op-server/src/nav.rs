@@ -371,6 +371,7 @@ pub fn side_menu() -> &'static [(&'static str, &'static str)] {
     &[
         ("Board", "/"),
         ("Projects", "/projects"),
+        ("Work packages", "/work_packages"),
         ("Statuses", "/statuses"),
         ("Types", "/types"),
         ("Priorities", "/priorities"),
