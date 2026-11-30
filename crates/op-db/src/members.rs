@@ -189,7 +189,11 @@ impl MemberRepository {
     /// .possible_assignee(project)` (`app/models/principals/scopes/possible_assignee.rb:49-58`),
     /// the project's own members (`entity_type IS NULL`) that `Member.assignable` keeps: a
     /// principal that is not locked, holding a role with the `work_package_assigned` permission
-    /// (`app/models/members/scopes/assignable.rb`). It is the list OpenProject's contract
+    /// (`app/models/members/scopes/assignable.rb`). A deleted principal (`status = 5`) is left
+    /// out as `Principal`'s default scope leaves it out. OpenProject's `Principal.not_locked`
+    /// also drops the builtin principals (`not_builtin`, by the `type` column: system,
+    /// anonymous, deleted user, service account); this port's `users` table has no `type`
+    /// column, so that part cannot be expressed here. It is a gap, not a claim. It is the list OpenProject's contract
     /// checks `assigned_to` and `responsible` against (`validate_people_visible`,
     /// `base_contract.rb:600-614`).
     pub async fn assignable_user_ids(
@@ -204,7 +208,7 @@ impl MemberRepository {
             JOIN member_roles mr ON mr.member_id = m.id
             JOIN role_permissions rp ON rp.role_id = mr.role_id
             WHERE m.project_id = $1 AND m.entity_type IS NULL
-              AND u.status <> 3 AND rp.permission = 'work_package_assigned'
+              AND u.status NOT IN (3, 5) AND rp.permission = 'work_package_assigned'
             ORDER BY m.user_id
             "#,
         )

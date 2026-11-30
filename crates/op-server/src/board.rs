@@ -2415,8 +2415,9 @@ async fn copy_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> R
 trait CopyStore {
     async fn insert_relation(&self, dto: CreateRelationDto) -> Result<(), String>;
     /// The versions a work package of `project_id` may be given: open and shared with the
-    /// project (`WorkPackage#assignable_versions`, `work_package/versions.rb:143-150`,
-    /// `Project#assignable_versions`, `projects/versions.rb:67-76`).
+    /// project, scope by scope as `Version.shared_with` (`WorkPackage#assignable_versions`,
+    /// `work_package/versions.rb:143-150`, `Project#assignable_versions`,
+    /// `projects/versions.rb:67-76`; `VersionRepository::find_open_assignable_for_project`).
     async fn assignable_version_ids(&self, project_id: i64) -> Result<Vec<i64>, String>;
     /// The people who may be assigned work in `project_id` (`Principal.possible_assignee`), the
     /// list `assigned_to` and `responsible` are validated against.
@@ -2436,14 +2437,9 @@ impl CopyStore for PgMutationStore {
 
     async fn assignable_version_ids(&self, project_id: i64) -> Result<Vec<i64>, String> {
         VersionRepository::new(self.pool.clone())
-            .find_shared_with_project(project_id)
+            .find_open_assignable_for_project(project_id)
             .await
-            .map(|rows| {
-                rows.into_iter()
-                    .filter(op_db::VersionRow::is_open)
-                    .map(|v| v.id)
-                    .collect()
-            })
+            .map(|rows| rows.into_iter().map(|v| v.id).collect())
             .map_err(|e| e.to_string())
     }
 
@@ -2840,6 +2836,17 @@ async fn create_core<S: CreationStore + ParentStore + CopyStore + GrantStore>(
                 &["A duplicate is created in the project of its original.".to_string()],
             );
         }
+    }
+    // The assignee is checked like the responsible person (`validate_people_visible` with
+    // `assignable_assignees`, `base_contract.rb:103-116,245-254`), for a plain create and a
+    // duplicate alike. A duplicate's assignee is prefilled in the form but posted by the client,
+    // so it is checked on the server.
+    match check_assignee(store, &caller, params.project_id, params.assigned_to_id).await {
+        Ok(None) => {}
+        Ok(Some(message)) => return create_unprocessable(form, &[message]),
+        Err(e) => return internal_error(e),
+    }
+    if let Some(o) = &original {
         dropped = match carry_from_original(store, &caller, o, &mut params).await {
             Ok(d) => d,
             Err(e) => return internal_error(e),
@@ -2875,6 +2882,46 @@ async fn create_core<S: CreationStore + ParentStore + CopyStore + GrantStore>(
             "A record the form refers to no longer exists.",
         ),
         Err(MutationError::Conflict(m) | MutationError::Store(m)) => internal_error(m),
+    }
+}
+
+/// The refusal for an assignee who may not be assigned work in the project, or `None`.
+///
+/// OpenProject: `validate_people_visible :assigned_to, "assigned_to_id", assignable_assignees`
+/// (`base_contract.rb:103-109,600-614`); a blank or zero id passes, and the message is
+/// `api_v3.errors.validation.invalid_user_assigned_to_work_package` with the attribute name
+/// "Assignee". The list is read only for a caller who may add work packages in the project: a
+/// caller who may not gets the create's own refusal, and learns nothing about who is assignable.
+/// A fault reading the list is an `Err`, never a pass.
+async fn check_assignee<S: CreationStore + CopyStore>(
+    store: &S,
+    caller: &mutation::Caller,
+    project_id: Option<i64>,
+    assignee: Option<i64>,
+) -> Result<Option<String>, String> {
+    let (Some(project), Some(assignee)) = (project_id, assignee.filter(|id| *id != 0)) else {
+        return Ok(None);
+    };
+    let (active, principal) = match (
+        mutation::MutationStore::project_active(store, project).await,
+        mutation::MutationStore::principal(store, caller, project).await,
+    ) {
+        (Ok(a), Ok(p)) => (a, p),
+        (Err(e), _) | (_, Err(e)) => return Err(format!("{e:?}")),
+    };
+    if !write_guard::may(&principal, active, mutation::ADD_WORK_PACKAGES) {
+        return Ok(None);
+    }
+    if store
+        .assignable_user_ids(project)
+        .await?
+        .contains(&assignee)
+    {
+        Ok(None)
+    } else {
+        Ok(Some(
+            "The chosen user is not allowed to be 'Assignee' for this work package.".to_string(),
+        ))
     }
 }
 
@@ -9330,7 +9377,7 @@ mod write_path_tests {
         f.wp = Ok(Some(original()));
         // What the original's version, responsible person and category are checked against.
         f.assignable_versions = vec![3];
-        f.assignable_users = vec![9];
+        f.assignable_users = vec![8, 9];
         f.categories = vec![2];
         f
     }
@@ -9658,9 +9705,11 @@ mod write_path_tests {
             p.project_id = OTHER_PROJECT;
             p
         });
+        // The caller may view the parent and manage subtasks in its project, so only the
+        // other-project rule can drop it.
         parent_elsewhere.memberships.insert(
             OTHER_PROJECT,
-            HashSet::from([VIEW_WORK_PACKAGES.to_string()]),
+            HashSet::from([VIEW_WORK_PACKAGES.to_string(), MANAGE_SUBTASKS.to_string()]),
         );
         let mut closed_version = carrier();
         closed_version.assignable_versions = vec![];
@@ -9752,6 +9801,134 @@ mod write_path_tests {
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(row.unwrap().parent_id, None);
         assert_eq!(location(&resp), "/work_packages/500?copy_dropped=parent");
+    }
+
+    /// Post a create for `PROJECT` with `extra` fields on top of subject and project, and return
+    /// the response.
+    async fn create_with(fake: &Fake, extra: &[(&str, &str)]) -> Response {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let mut fields = vec![("project_id", "10"), ("subject", "c")];
+        fields.extend_from_slice(extra);
+        let form = create_form(&c, &fields);
+        create_core(&PageStore(fake), &ctx(Some(&who), &headers, false), &form).await
+    }
+
+    /// The assignee is validated against the project's assignable people, like the responsible
+    /// person: for a duplicate and for a plain create. One case per kind of refusal the store
+    /// answers with "not in the list" (a locked person, a person with no assignable role, a
+    /// non-member are all absent from it); nothing is stored and no relation is added.
+    #[tokio::test]
+    async fn an_assignee_who_cannot_be_assigned_is_refused_with_nothing_stored() {
+        for (label, assignee) in [("locked", "7"), ("not assignable or not a member", "8")] {
+            for copy in [false, true] {
+                let mut fake = carrier();
+                // Locked 7 and non-assignable 8 are both absent from the list.
+                fake.assignable_users = vec![9];
+                let mut extra = vec![("assigned_to_id", assignee)];
+                if copy {
+                    extra.push(("copied_from", "101"));
+                }
+                let resp = create_with(&fake, &extra).await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{label} copy={copy}"
+                );
+                let html = body(resp).await;
+                assert!(
+                    html.contains("not allowed to be &#39;Assignee&#39;")
+                        || html.contains("not allowed to be 'Assignee'"),
+                    "{label} copy={copy}: {html}"
+                );
+                assert!(fake.inserts.lock().unwrap().is_empty(), "{label}: stored");
+                assert!(
+                    fake.relations.lock().unwrap().is_empty(),
+                    "{label}: related"
+                );
+            }
+        }
+    }
+
+    /// An assignable assignee, and a blank or zero one (which the contract does not check), is
+    /// accepted, for a duplicate and a plain create.
+    #[tokio::test]
+    async fn an_assignable_assignee_creates() {
+        for copy in [false, true] {
+            for (assignee, expected) in [("8", Some(8)), ("0", Some(0)), ("", None)] {
+                let fake = carrier();
+                let mut extra = vec![("assigned_to_id", assignee)];
+                if copy {
+                    extra.push(("copied_from", "101"));
+                }
+                let resp = create_with(&fake, &extra).await;
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{assignee:?} {copy}");
+                let inserts = fake.inserts.lock().unwrap();
+                assert_eq!(inserts.len(), 1);
+                assert_eq!(inserts[0].assigned_to_id, expected, "{assignee:?} {copy}");
+            }
+        }
+    }
+
+    /// A caller who may not add work packages in the project gets the create's own refusal, not
+    /// an answer about who is assignable there. Disable-check: reading the list before the
+    /// permission would turn this 403 into a 422.
+    #[tokio::test]
+    async fn the_assignee_list_is_not_read_for_a_caller_who_may_not_add() {
+        let mut fake = Fake::new().member_of(PROJECT, &[VIEW_WORK_PACKAGES]);
+        fake.assignable_users = vec![9];
+        let resp = create_with(&fake, &[("assigned_to_id", "7")]).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(fake.inserts.lock().unwrap().is_empty());
+        // The same caller with the permission is told.
+        let mut allowed = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        allowed.assignable_users = vec![9];
+        let resp = create_with(&allowed, &[("assigned_to_id", "7")]).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// A fault reading the assignable people for the assignee is a 500 and writes nothing.
+    #[tokio::test]
+    async fn a_fault_reading_the_assignees_writes_nothing() {
+        let mut fake = carrier();
+        fake.lists_fail = vec!["people"];
+        let resp = create_with(&fake, &[("assigned_to_id", "8")]).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(fake.inserts.lock().unwrap().is_empty());
+    }
+
+    /// A duplicate whose `parent_id` is posted by hand gets the create's parent check, not the
+    /// original's parent: a parent the caller cannot view and a milestone are refused, and
+    /// nothing is stored or related.
+    #[tokio::test]
+    async fn a_duplicate_with_a_hand_posted_parent_is_checked_like_a_create() {
+        let mut hidden = carrier();
+        hidden.others.insert(60, {
+            let mut p = original();
+            p.id = 60;
+            p.project_id = OTHER_PROJECT;
+            p
+        });
+        let mut milestone = carrier();
+        milestone.milestone = true;
+        for (label, fake, parent, message) in [
+            ("hidden parent", hidden, "60", "Parent may not be accessed."),
+            (
+                "milestone parent",
+                milestone,
+                "50",
+                "Parent cannot be a milestone.",
+            ),
+        ] {
+            let resp = create_with(&fake, &[("copied_from", "101"), ("parent_id", parent)]).await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{label}");
+            assert!(body(resp).await.contains(message), "{label}");
+            assert!(fake.inserts.lock().unwrap().is_empty(), "{label}: stored");
+            assert!(
+                fake.relations.lock().unwrap().is_empty(),
+                "{label}: related"
+            );
+        }
     }
 
     /// A fault reading any one of the lists the carried attributes are checked against is a 500

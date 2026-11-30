@@ -74,17 +74,31 @@ prefilled in the form and posted. If the original's type, status, priority or as
 from the form's option list (a store fault, or the 500-user cap), it is added as an option so the
 copy does not silently lose it.
 
+The posted assignee is checked on the server against the project's assignable people, by the rule
+OpenProject applies to `assigned_to` and `responsible` alike (`validate_people_visible` with
+`assignable_assignees`; `assignable_responsibles` is an alias, `base_contract.rb:103-116,245-254`).
+A person who is not in the list is a **422** on the form (`The chosen user is not allowed to be
+'Assignee' for this work package.`) and nothing is stored. A blank or zero assignee passes, as in
+OpenProject. The same check runs for a plain create. The list is read only for a caller who may add
+work packages in the project, so a caller who may not gets the create's 403 and learns nothing
+about who is assignable.
+
 Parent, version, category and responsible person have no form field. The server reads them from the
 original and carries each one only where OpenProject's create contract would accept it for this
 caller in the original's project:
 
 - **parent**: `check_parent` (viewable, not a milestone, same project, `manage_subtasks`);
-- **version**: `assign_versions`, and the version is open and shared with the project
-  (`assignable_versions`);
+- **version**: `assign_versions`, and the version is one of the project's open assignable versions
+  (`assignable_versions`). `VersionRepository::find_open_assignable_for_project` follows
+  `Version.shared_with` scope by scope (`versions/scopes/shared_with.rb`, `rolled_up.rb`): the
+  project's own versions; `system` versions of an active project; `tree` versions of an active
+  project in the same tree (the root's nested set); `descendants` and `hierarchy` versions of an
+  active ancestor; `hierarchy` versions of an active project in the project's own subtree. The
+  older `find_shared_with_project` is a simplified query and is not used for this;
 - **category**: one of the project's categories (`validate_category`);
 - **responsible**: in the project's assignable people (`validate_people_visible`,
-  `base_contract.rb:111-116`; `Member.assignable`: not locked, a role with
-  `work_package_assigned`).
+  `base_contract.rb:111-116`; `Member.assignable`: a principal that is not locked and not deleted,
+  with a role with `work_package_assigned`).
 
 Where the contract would refuse, OpenProject shows a readonly or invalid error on the form and the
 user clears the field. The port has no field to show it on, so it **drops the attribute, creates the
@@ -103,3 +117,18 @@ gaps; they belong to project and bulk copy (row 33). Attachments are not carried
 whether the create form honours the original's attachment links was not checked. The project-scoped
 route `/projects/:p/work_packages/:id/copy` and the project picker are not served. Work package
 shares are not modelled (see above).
+
+- **Status workflow.** OpenProject's `validate_status_transition` (`base_contract.rb:368-374`)
+  refuses a status the workflow does not allow from the current one (unless the type changed). The
+  port does not check it, for a duplicate or any other create. A duplicate posts the original's
+  status, and the create contract in OpenProject would judge it for the new work package.
+- **Builtin principals.** `Principal.not_locked` also excludes the builtin principals (`not_builtin`:
+  system, anonymous, deleted user, service account, by the `type` column). The port's `users` table
+  has no `type` column, so the assignable-people query cannot exclude them; it excludes locked and
+  deleted statuses only. A builtin principal with a membership and an assignable role would be
+  accepted as an assignee or responsible person.
+- **The dropped-attribute notice can be forged.** `?copy_dropped=parent,version` is read from the
+  query string of the detail page, not from stored state, so anyone can open any work package with
+  that query and see the notice. The notice names only the four fixed attributes and echoes nothing
+  else, so the effect is a false line on a page the person already may view, not a leak.
+
