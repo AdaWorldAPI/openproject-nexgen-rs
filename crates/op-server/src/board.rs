@@ -687,6 +687,20 @@ fn sort_by_text<T>(items: &mut [T], ascending: bool, key: impl Fn(&T) -> String)
 /// handlers would accept this caller (the same `authorize_update` they run).
 /// A store fault hides the link and is logged; the page still renders.
 async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -> String {
+    let (may_edit, may_delete) = wp_edit_delete_rights(store, ctx, id).await;
+    let edit_href = format!("/work_packages/{id}/edit");
+    let delete_href = format!("/work_packages/{id}/delete");
+    toolbar(&[
+        may_edit.then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
+        may_delete.then_some(("Delete", delete_href.as_str(), "delete-link")),
+    ])
+}
+
+/// Whether the caller may edit and may delete work package `id`: the decisions the
+/// edit and delete handlers take (`authorize_update`, `authorize_delete`), shared by
+/// the detail toolbar and the dual page's rail so they cannot drift apart. A store
+/// fault means "may not" and is logged.
+async fn wp_edit_delete_rights<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -> (bool, bool) {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
     let may_edit = match mutation::authorize_update(&PageStore(store), &caller, id).await {
         Ok(_) => true,
@@ -700,12 +714,132 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
         && mutation::authorize_delete(&PageStore(store), &caller, id)
             .await
             .is_ok();
-    let edit_href = format!("/work_packages/{id}/edit");
-    let delete_href = format!("/work_packages/{id}/delete");
-    toolbar(&[
-        may_edit.then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
-        may_delete.then_some(("Delete", delete_href.as_str(), "delete-link")),
-    ])
+    (may_edit, may_delete)
+}
+
+/// One icon of the dual page's rail: a plain link to an existing, permission-checked page.
+struct RailTool {
+    icon: &'static str,
+    label: &'static str,
+    href: String,
+}
+
+/// Where the rail's "New work package" icon points, and the projects whose
+/// `add_work_packages` permission would make it useful.
+struct RailNew {
+    href: String,
+    candidates: Vec<i64>,
+}
+
+/// How many projects the global list probes for an add permission before it gives up
+/// (each probe is one membership lookup). Giving up hides the icon; it never shows it.
+const RAIL_ADD_PROBE_LIMIT: usize = 25;
+
+/// Whether the caller is signed in and may add work packages to `project_id`: what
+/// [`new_form_core`] requires before it opens the form for a fixed project.
+async fn rail_may_add<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, project_id: i64) -> bool {
+    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    if !matches!(caller, mutation::Caller::Actor { .. }) {
+        return false;
+    }
+    let page_store = PageStore(store);
+    match (
+        mutation::MutationStore::project_active(&page_store, project_id).await,
+        mutation::MutationStore::principal(&page_store, &caller, project_id).await,
+    ) {
+        (Ok(active), Ok(principal)) => write_guard::may(&principal, active, ADD_WORK_PACKAGES),
+        _ => false,
+    }
+}
+
+/// The tools the caller may use on the dual page, in rail order: with a selected
+/// work package Edit, Delete and Open full page; then New work package when any
+/// candidate project accepts an add. Each is gated exactly as its target page is;
+/// an anonymous caller gets no Edit, Delete or New.
+async fn rail_tools<S: WpStore>(
+    store: &S,
+    ctx: &WriteCtx<'_>,
+    selected: Option<i64>,
+    new: Option<RailNew>,
+) -> Vec<RailTool> {
+    let signed_in = matches!(
+        write_guard::caller_of(ctx.who, ctx.allow_anonymous),
+        mutation::Caller::Actor { .. }
+    );
+    let mut tools = Vec::new();
+    if let Some(id) = selected {
+        let (may_edit, may_delete) = if signed_in {
+            wp_edit_delete_rights(store, ctx, id).await
+        } else {
+            (false, false)
+        };
+        if may_edit {
+            tools.push(RailTool {
+                icon: "✏️",
+                label: "Edit",
+                href: format!("/work_packages/{id}/edit"),
+            });
+        }
+        if may_delete {
+            tools.push(RailTool {
+                icon: "🗑️",
+                label: "Delete",
+                href: format!("/work_packages/{id}/delete"),
+            });
+        }
+        tools.push(RailTool {
+            icon: "↗",
+            label: "Open full page",
+            href: format!("/work_packages/{id}"),
+        });
+    }
+    if let Some(new) = new {
+        let mut may_add = false;
+        for project_id in new.candidates.iter().take(RAIL_ADD_PROBE_LIMIT) {
+            if rail_may_add(store, ctx, *project_id).await {
+                may_add = true;
+                break;
+            }
+        }
+        if may_add {
+            tools.push(RailTool {
+                icon: "➕",
+                label: "New work package",
+                href: new.href,
+            });
+        }
+    }
+    tools
+}
+
+/// The rail's contents: a vertical `<nav class="rail-tools">` of icon links (the
+/// text label is each link's `title` and `aria-label`). Empty tools give an empty nav.
+fn render_rail_tools(tools: &[RailTool]) -> String {
+    let links: String = tools
+        .iter()
+        .map(|t| {
+            format!(
+                "<a href=\"{}\" title=\"{l}\" aria-label=\"{l}\">{}</a>",
+                esc(&t.href),
+                t.icon,
+                l = esc(t.label)
+            )
+        })
+        .collect();
+    format!("<nav class=\"rail-tools\" aria-label=\"Tools\">{links}</nav>")
+}
+
+/// The `open` id when it names a work package of the list (open, in scope), else none.
+fn selected_wp(
+    wps: &[op_db::work_packages::WorkPackageRow],
+    names: &WpListNames<'_>,
+    open: Option<i64>,
+) -> Option<i64> {
+    let id = open?;
+    open_sorted(wps, names, None)
+        .iter()
+        .any(|w| w.id == id)
+        .then_some(id)
 }
 
 /// The detail toolbar for a project: an Edit link only when the edit handlers
@@ -2231,6 +2365,8 @@ fn open_param(query: &HashMap<String, String>) -> Option<i64> {
 pub async fn work_package_list(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Work packages", "the work package list").into_response();
@@ -2261,11 +2397,32 @@ pub async fn work_package_list(
         truncation_note(page.items.len(), page.total)
     );
     let two = render_wp_preview(&page.items, &names, &scope, open, sort, &view);
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    let new = RailNew {
+        href: "/work_packages/new".to_string(),
+        candidates: tables
+            .projects
+            .iter()
+            .filter(|p| p.active)
+            .map(|p| p.id)
+            .collect(),
+    };
+    let rail = render_rail_tools(
+        &rail_tools(
+            &PgWpStore { pool: pool.clone() },
+            &ctx,
+            selected_wp(&page.items, &names, open),
+            Some(new),
+        )
+        .await,
+    );
     Html(page_shell_duo_at(
         "/work_packages",
         "Work packages",
         &one,
         &two,
+        &rail,
     ))
     .into_response()
 }
@@ -2276,6 +2433,8 @@ pub async fn project_work_package_list(
     Path(id): Path<i64>,
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Work packages", "the work package list").into_response();
@@ -2319,11 +2478,27 @@ pub async fn project_work_package_list(
         truncation_note(page.items.len(), page.total)
     );
     let two = render_wp_preview(&page.items, &names, &scope, open, sort, &view);
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    let new = RailNew {
+        href: format!("/work_packages/new?project_id={id}"),
+        candidates: vec![id],
+    };
+    let rail = render_rail_tools(
+        &rail_tools(
+            &PgWpStore { pool: pool.clone() },
+            &ctx,
+            selected_wp(&page.items, &names, open),
+            Some(new),
+        )
+        .await,
+    );
     Html(page_shell_duo_at(
         "/projects",
         &format!("Work packages — {}", esc(&project.name)),
         &one,
         &two,
+        &rail,
     ))
     .into_response()
 }
@@ -3767,13 +3942,19 @@ fn page_shell_with_at(
     body_html: &str,
     regions: &WideFieldMask,
 ) -> String {
-    page_shell_core(current, title, body_html, regions, false)
+    page_shell_core(current, title, body_html, regions, None)
 }
 
 /// The dual page: the center zone is [`a2ui_layout`]'s two-pane `.a2-duo`
 /// (at 1920px: 210 | 820 | 820 | 70) holding `plane_one` and `plane_two`, and
-/// the right zone is the 70px rail (`data-region="rail"`, empty for now).
-fn page_shell_duo_at(current: &str, title: &str, plane_one: &str, plane_two: &str) -> String {
+/// the right zone is the 70px rail (`data-region="rail"`) holding `rail_html`.
+fn page_shell_duo_at(
+    current: &str,
+    title: &str,
+    plane_one: &str,
+    plane_two: &str,
+    rail_html: &str,
+) -> String {
     let planes = format!(
         "<main class=\"plane\" data-plane=\"1\">{plane_one}</main>\
          <div class=\"plane\" data-plane=\"2\">{plane_two}</div>"
@@ -3783,7 +3964,7 @@ fn page_shell_duo_at(current: &str, title: &str, plane_one: &str, plane_two: &st
         title,
         &planes,
         &layout::default_region_mask(),
-        true,
+        Some(rail_html),
     )
 }
 
@@ -3792,8 +3973,10 @@ fn page_shell_core(
     title: &str,
     body_html: &str,
     regions: &WideFieldMask,
-    duo: bool,
+    rail: Option<&str>,
 ) -> String {
+    let duo = rail.is_some();
+    let rail_html = rail.unwrap_or("");
     let (center_class, rail_attr) = if duo {
         (
             format!("{} a2-duo", Region::Center.marker()),
@@ -3824,7 +4007,7 @@ fn page_shell_core(
     // The dual page always carries its 70px rail: the grid has the column either way.
     let right_menu_region = if duo || layout::region_on(regions, "right_menu") {
         format!(
-            "<aside class=\"{} sidemenu-region rightmenu\"{rail_attr}></aside>",
+            "<aside class=\"{} sidemenu-region rightmenu\"{rail_attr}>{rail_html}</aside>",
             Region::RightPanel.marker()
         )
     } else {
@@ -3967,6 +4150,9 @@ fn page_shell_core(
   .progress .progress-label {{ position: absolute; left: 108px; top: -3px; font-size: 0.75rem; color: var(--brand-muted); }}
   td.nodata {{ text-align: center; color: var(--brand-muted); padding: 2rem; }}
   aside.sidemenu-region {{ background: var(--brand-side-bg); color: var(--brand-side-fg); padding: 0.75rem 0; min-height: 100%; }}
+  nav.rail-tools {{ display: flex; flex-direction: column; align-items: center; gap: 0.5rem; padding: 0.25rem 0; }}
+  nav.rail-tools a {{ display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; border-radius: var(--brand-radius-sm); color: var(--brand-side-fg); font-size: 1.25rem; }}
+  nav.rail-tools a:hover {{ background: var(--brand-side-hover); text-decoration: none; }}
   .sidemenu ul {{ list-style: none; margin: 0; padding: 0; }}
   .sidemenu-primary a {{ display: block; padding: 0.5rem 1.25rem; color: var(--brand-side-fg); font-weight: 600; }}
   .sidemenu-primary a:hover {{ background: var(--brand-side-hover); text-decoration: none; }}
@@ -4848,7 +5034,7 @@ mod tests {
     /// planes, and the 70px rail aside beside it.
     #[test]
     fn the_dual_page_has_an_a2_duo_centre_with_two_planes_and_the_rail() {
-        let html = page_shell_duo_at("/work_packages", "t", "<p>one</p>", "<p>two</p>");
+        let html = page_shell_duo_at("/work_packages", "t", "<p>one</p>", "<p>two</p>", "");
         assert!(
             html.contains("<div class=\"region-center a2-duo\">"),
             "{html}"
@@ -5089,7 +5275,7 @@ mod tests {
     /// At phone width the two panes stack, and the rule follows the theme rules.
     #[test]
     fn the_phone_rules_stack_the_duo_panes_after_the_theme() {
-        let html = page_shell_duo_at("/work_packages", "t", "a", "b");
+        let html = page_shell_duo_at("/work_packages", "t", "a", "b", "");
         let at = html.find("@media (max-width: 640px)").expect("phone rule");
         let phone = &html[at..at + html[at..].find("}\n").expect("rule ends") + 1];
         assert!(phone.contains(".a2-duo { display: block; }"), "{phone}");
@@ -6806,6 +6992,209 @@ mod write_path_tests {
             offered_any |= offered;
         }
         assert!(offered_any, "offered to someone, or this proves nothing");
+    }
+
+    // ── the dual page's rail ─────────────────────────────────────────
+
+    /// The rail's links for a caller, as the list handlers render them.
+    async fn rail_for(
+        fake: &Fake,
+        who: Option<&Who>,
+        anon: bool,
+        selected: Option<i64>,
+        new: Option<RailNew>,
+    ) -> String {
+        let none = HeaderMap::new();
+        render_rail_tools(&rail_tools(fake, &ctx(who, &none, anon), selected, new).await)
+    }
+
+    fn project_new() -> Option<RailNew> {
+        Some(RailNew {
+            href: format!("/work_packages/new?project_id={PROJECT}"),
+            candidates: vec![PROJECT],
+        })
+    }
+
+    #[tokio::test]
+    async fn the_rail_offers_edit_delete_and_open_to_a_permitted_caller() {
+        let alice = alice();
+        let fake = Fake::new().member_of(
+            PROJECT,
+            &[EDIT_WORK_PACKAGES, mutation::DELETE_WORK_PACKAGES],
+        );
+        let rail = rail_for(&fake, Some(&alice), false, Some(101), None).await;
+        assert!(
+            rail.starts_with("<nav class=\"rail-tools\" aria-label=\"Tools\">"),
+            "{rail}"
+        );
+        assert!(
+            rail.contains(
+                "href=\"/work_packages/101/edit\" title=\"Edit\" aria-label=\"Edit\">✏️</a>"
+            ),
+            "{rail}"
+        );
+        assert!(
+            rail.contains(
+                "href=\"/work_packages/101/delete\" title=\"Delete\" aria-label=\"Delete\">🗑️</a>"
+            ),
+            "{rail}"
+        );
+        assert!(
+            rail.contains("href=\"/work_packages/101\" title=\"Open full page\""),
+            "{rail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_caller_without_edit_or_delete_rights_sees_only_open() {
+        let alice = alice();
+        let viewer = Fake::new().member_of(PROJECT, &[]);
+        let elsewhere = Fake::new().member_of(
+            OTHER_PROJECT,
+            &[EDIT_WORK_PACKAGES, mutation::DELETE_WORK_PACKAGES],
+        );
+        for (label, fake) in [
+            ("no rights", &viewer),
+            ("rights in another project", &elsewhere),
+        ] {
+            let rail = rail_for(fake, Some(&alice), false, Some(101), None).await;
+            assert!(
+                rail.contains("href=\"/work_packages/101\""),
+                "{label}: {rail}"
+            );
+            assert!(!rail.contains("/edit"), "{label}: {rail}");
+            assert!(!rail.contains("/delete"), "{label}: {rail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_caller_never_gets_edit_delete_or_new() {
+        let mut fake = Fake::new().member_of(
+            PROJECT,
+            &[
+                EDIT_WORK_PACKAGES,
+                mutation::DELETE_WORK_PACKAGES,
+                mutation::ADD_WORK_PACKAGES,
+            ],
+        );
+        fake.admin = true;
+        for anon in [false, true] {
+            let rail = rail_for(&fake, None, anon, Some(101), project_new()).await;
+            assert!(rail.contains("href=\"/work_packages/101\""), "{rail}");
+            assert!(!rail.contains("/edit"), "anon={anon}: {rail}");
+            assert!(!rail.contains("/delete"), "anon={anon}: {rail}");
+            assert!(!rail.contains("/new"), "anon={anon}: {rail}");
+        }
+        // The same fake does offer all of it to a signed-in person, so the above is not vacuous.
+        let alice = alice();
+        let rail = rail_for(&fake, Some(&alice), false, Some(101), project_new()).await;
+        assert!(
+            rail.contains("/edit") && rail.contains("/delete") && rail.contains("/new"),
+            "{rail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_rail_offers_new_exactly_when_the_new_form_opens() {
+        let alice = alice();
+        let none = HeaderMap::new();
+        let adder = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let elsewhere = Fake::new().member_of(OTHER_PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let editor = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let mut archived = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        archived.active = Ok(false);
+        let query = HashMap::from([("project_id".to_string(), PROJECT.to_string())]);
+        let cases: [(&str, &Fake, Option<&Who>, bool); 5] = [
+            ("may add here", &adder, Some(&alice), true),
+            ("may add elsewhere", &elsewhere, Some(&alice), false),
+            ("may only edit", &editor, Some(&alice), false),
+            ("archived project", &archived, Some(&alice), false),
+            ("signed out", &adder, None, false),
+        ];
+        let mut offered_any = false;
+        for (label, fake, who, expect) in cases {
+            let opens = new_form_core(fake, &ctx(who, &none, false), &query, &[])
+                .await
+                .status()
+                == StatusCode::OK;
+            let rail = rail_for(fake, who, false, None, project_new()).await;
+            let offered = rail.contains("href=\"/work_packages/new?project_id=10\"");
+            assert_eq!(offered, expect, "{label}: {rail}");
+            assert_eq!(offered, opens, "{label}: rail and form disagree");
+            offered_any |= offered;
+        }
+        assert!(offered_any, "offered to someone, or this proves nothing");
+    }
+
+    #[tokio::test]
+    async fn the_global_rail_offers_new_when_any_project_accepts_an_add() {
+        let alice = alice();
+        let fake = Fake::new().member_of(OTHER_PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let global = |candidates: Vec<i64>| {
+            Some(RailNew {
+                href: "/work_packages/new".to_string(),
+                candidates,
+            })
+        };
+        let rail = rail_for(
+            &fake,
+            Some(&alice),
+            false,
+            None,
+            global(vec![PROJECT, OTHER_PROJECT]),
+        )
+        .await;
+        assert!(rail.contains("href=\"/work_packages/new\""), "{rail}");
+        let rail = rail_for(&fake, Some(&alice), false, None, global(vec![PROJECT])).await;
+        assert!(!rail.contains("/new"), "{rail}");
+        let rail = rail_for(&fake, Some(&alice), false, None, global(vec![])).await;
+        assert!(!rail.contains("/new"), "{rail}");
+    }
+
+    #[tokio::test]
+    async fn without_a_selection_the_rail_has_no_work_package_tools() {
+        let alice = alice();
+        let mut fake = Fake::new();
+        fake.admin = true;
+        let rail = rail_for(&fake, Some(&alice), false, None, None).await;
+        assert_eq!(
+            rail,
+            "<nav class=\"rail-tools\" aria-label=\"Tools\"></nav>"
+        );
+        let rail = rail_for(&fake, Some(&alice), false, None, project_new()).await;
+        assert!(
+            !rail.contains("/edit")
+                && !rail.contains("/delete")
+                && !rail.contains("/work_packages/101"),
+            "{rail}"
+        );
+    }
+
+    #[test]
+    fn the_rail_is_inside_the_rail_aside_and_selection_is_scoped_to_the_list() {
+        let html = page_shell_duo_at(
+            "/work_packages",
+            "t",
+            "a",
+            "b",
+            "<nav class=\"rail-tools\"></nav>",
+        );
+        assert!(
+            html.contains("data-region=\"rail\"><nav class=\"rail-tools\"></nav></aside>"),
+            "{html}"
+        );
+        let tables = WpListTables {
+            statuses: vec![],
+            types: vec![],
+            users: vec![],
+            projects: vec![],
+            priorities: vec![],
+        };
+        let names = tables.names();
+        let rows = vec![wp()];
+        assert_eq!(selected_wp(&rows, &names, Some(101)), Some(101));
+        assert_eq!(selected_wp(&rows, &names, Some(999)), None);
+        assert_eq!(selected_wp(&rows, &names, None), None);
     }
 
     #[tokio::test]

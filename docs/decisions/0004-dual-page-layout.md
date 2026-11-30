@@ -17,8 +17,8 @@ centre | 70px rail). The centre carries the `.a2-duo` class, which splits it int
 1920px = 210 + 2 × 820 + 70 (`a2ui-layout` pins this arithmetic in its tests). The two planes are
 `<div class="plane" data-plane="1|2">` inside `<div class="region-center a2-duo">`. The rail is an
 empty `<aside class="region-right_panel … rightmenu" data-region="rail">`; the dual page always
-renders it, whatever the region mask says, because the grid has the column either way. Tool icons
-are a later slice.
+renders it, whatever the region mask says, because the grid has the column either way. Its tool
+icons are described under DP3.
 
 - **Left plane (navigator).** Each project is a folder: 📂 when it holds the selected work package
   (or is the only project listed, on `/projects/:id/work_packages`), 📁 otherwise. Beneath it the
@@ -71,6 +71,35 @@ sort.
 
 All three are pure renderers over the rows the list already loaded; no new query.
 
+## DP3 — the tool rail
+
+The 70px rail holds `<nav class="rail-tools" aria-label="Tools">`, a vertical stack of icon links
+(44px tap targets, brand tokens only). Each is a plain link to an existing page, with the text label
+in `title` and `aria-label`, and each is shown only when the caller may use that page. The nav is
+always rendered, empty when nothing applies, so the column stays.
+
+| Icon | Target | Shown when |
+|---|---|---|
+| ✏️ Edit | `/work_packages/<id>/edit` | a work package is selected and signed in and `authorize_update` allows |
+| 🗑️ Delete | `/work_packages/<id>/delete` | a work package is selected and signed in and `authorize_delete` allows |
+| ↗ Open full page | `/work_packages/<id>` | a work package is selected (`?open=` names a work package of the list) |
+| ➕ New work package | `/work_packages/new?project_id=<id>` on `/projects/:id/work_packages`; `/work_packages/new` on `/work_packages` | signed in and `add_work_packages` in an active project |
+
+- **Same checks as the pages.** Edit and Delete use `wp_edit_delete_rights`, the code the detail
+  toolbar uses (`authorize_update`, `authorize_delete`). New uses the check `new_form_core` runs for a
+  fixed project (`project_active`, `principal`, `write_guard::may(…, ADD_WORK_PACKAGES)`). Tests
+  assert that the rail and the target page agree for each kind of caller. An anonymous caller never
+  gets Edit, Delete or New, also under `OP_ALLOW_ANONYMOUS`.
+- **Global list.** The new form there asks for a project, so New is shown when the caller may add in
+  at least one active project. The rail probes the active projects in id order and stops at the first
+  that allows it, at most `RAIL_ADD_PROBE_LIMIT` (25) projects, one membership lookup each. A caller
+  who may add only in a project after the first 25 does not see the icon on the global list (it is
+  still there on that project's list). Giving up hides the icon; it never shows one wrongly.
+- **Selection is the list's.** An `open` id that is not in the list shows no work-package tools, as
+  it shows the overview.
+- **Phone width.** The existing phone rule hides the rail (`aside.sidemenu-region.rightmenu`); the
+  selected work package's "Open full page" link remains in the right plane.
+
 ## Decision
 
 The folder navigator is the port's choice for the 820px left plane, with the owner's layout. It is
@@ -81,5 +110,5 @@ Not done: the navigator lists every open work package of the fetched page (at mo
 500) without collapsing folders; a project with thousands of open work packages shows the newest
 500, with the truncation note.
 
-**Revisit when** the tool rail (next slice) needs the planes' data differently, or when a project's
+**Revisit when** the rail's probe for the global New icon is too slow or too narrow, or when a project's
 open work packages outgrow one page and folders must load their children on demand.
