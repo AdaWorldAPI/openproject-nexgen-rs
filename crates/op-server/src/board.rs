@@ -8908,6 +8908,10 @@ mod write_path_tests {
                 let resp = time_log::create_core(fake, &cx, &form).await;
                 assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label} {anon}");
                 assert!(body(resp).await.contains("needs a signed-in user"));
+                // Not even a malformed post is answered before the sign-in check.
+                let form = time_form(&c, &actor_key(None), &[("time_entry[entity_id]", "")]);
+                let resp = time_log::create_core(fake, &cx, &form).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label} {anon}");
                 assert!(entries(fake).is_empty());
             }
         }
