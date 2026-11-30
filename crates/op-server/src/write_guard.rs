@@ -232,6 +232,13 @@ pub trait WpStore {
         allow_anonymous: bool,
     ) -> Result<Principal, StoreError>;
     async fn edit_options(&self) -> EditOptions;
+    /// Where the caller may add work packages, for the global list's "New" tool: see [`AddGrants`].
+    /// At most two queries however many projects there are.
+    async fn add_grants(
+        &self,
+        who: Option<&Who>,
+        allow_anonymous: bool,
+    ) -> Result<AddGrants, StoreError>;
     /// The update as one unit of work (lookup, authorization, UPDATE and journal on one
     /// transaction): [`MutationStore::update_unit_of_work`] seen from the pages.
     async fn update_unit_of_work(
@@ -240,6 +247,19 @@ pub trait WpStore {
         id: i64,
         dto: UpdateWorkPackageDto,
     ) -> Result<op_db::work_packages::WorkPackageRow, MutationError>;
+}
+
+/// Where a caller may add work packages, as `mutation::may` decides it for each project: a
+/// signed-in, provisioned, active person; an admin in every active project, anyone else in the
+/// active projects where a membership's roles grant `add_work_packages`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddGrants {
+    /// Anonymous, unprovisioned or locked: nowhere.
+    Nobody,
+    /// An admin: in every active project.
+    Admin,
+    /// Exactly these active projects.
+    Projects(Vec<i64>),
 }
 
 /// The Postgres-backed [`WpStore`].
@@ -294,6 +314,34 @@ impl WpStore for PgWpStore {
         allow_anonymous: bool,
     ) -> Result<Principal, StoreError> {
         load_principal(&self.pool, who, project_id, allow_anonymous).await
+    }
+
+    async fn add_grants(
+        &self,
+        who: Option<&Who>,
+        allow_anonymous: bool,
+    ) -> Result<AddGrants, StoreError> {
+        let Caller::Actor { login } = caller_of(who, allow_anonymous) else {
+            return Ok(AddGrants::Nobody);
+        };
+        let Some(user) = UserRepository::new(self.pool.clone())
+            .find_by_login(&login)
+            .await
+            .map_err(store_err)?
+        else {
+            return Ok(AddGrants::Nobody);
+        };
+        if !user.is_active() {
+            return Ok(AddGrants::Nobody);
+        }
+        if user.admin {
+            return Ok(AddGrants::Admin);
+        }
+        let ids = op_db::MemberRepository::new(self.pool.clone())
+            .active_project_ids_with_permission(user.id, mutation::ADD_WORK_PACKAGES)
+            .await
+            .map_err(store_err)?;
+        Ok(AddGrants::Projects(ids))
     }
 
     async fn edit_options(&self) -> EditOptions {

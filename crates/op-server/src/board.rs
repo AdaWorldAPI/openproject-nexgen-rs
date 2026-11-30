@@ -615,6 +615,16 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Marks a response as per-user: the pages show tools by the caller's permissions, so no
+/// shared cache may keep them.
+fn private_no_store(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp
+}
+
 /// Shared "database not connected" fallback page — used by the board and
 /// both detail routes when `state.db` is `None`.
 fn not_connected_page(title: &str, subject: &str) -> Html<String> {
@@ -687,7 +697,7 @@ fn sort_by_text<T>(items: &mut [T], ascending: bool, key: impl Fn(&T) -> String)
 /// handlers would accept this caller (the same `authorize_update` they run).
 /// A store fault hides the link and is logged; the page still renders.
 async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -> String {
-    let (may_edit, may_delete) = wp_edit_delete_rights(store, ctx, id).await;
+    let (may_edit, may_delete) = wp_edit_delete_rights(store, ctx, id, "detail toolbar").await;
     let edit_href = format!("/work_packages/{id}/edit");
     let delete_href = format!("/work_packages/{id}/delete");
     toolbar(&[
@@ -700,12 +710,17 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
 /// edit and delete handlers take (`authorize_update`, `authorize_delete`), shared by
 /// the detail toolbar and the dual page's rail so they cannot drift apart. A store
 /// fault means "may not" and is logged.
-async fn wp_edit_delete_rights<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -> (bool, bool) {
+async fn wp_edit_delete_rights<S: WpStore>(
+    store: &S,
+    ctx: &WriteCtx<'_>,
+    id: i64,
+    context: &'static str,
+) -> (bool, bool) {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
     let may_edit = match mutation::authorize_update(&PageStore(store), &caller, id).await {
         Ok(_) => true,
         Err(MutationError::Store(e)) => {
-            tracing::warn!(work_package = id, error = %e, "detail page: edit permission not checked");
+            tracing::warn!(work_package = id, context, error = %e, "edit permission not checked");
             false
         }
         Err(_) => false,
@@ -724,16 +739,14 @@ struct RailTool {
     href: String,
 }
 
-/// Where the rail's "New work package" icon points, and the projects whose
-/// `add_work_packages` permission would make it useful.
-struct RailNew {
-    href: String,
-    candidates: Vec<i64>,
+/// Where the rail's "New work package" icon points and which projects it asks about.
+enum RailNew {
+    /// A project's own list: the new form for that project.
+    Project(i64),
+    /// The global list: the new form that asks for a project. `active` are the active
+    /// projects the list knows (an admin may add in any of them).
+    Global { active: Vec<i64> },
 }
-
-/// How many projects the global list probes for an add permission before it gives up
-/// (each probe is one membership lookup). Giving up hides the icon; it never shows it.
-const RAIL_ADD_PROBE_LIMIT: usize = 25;
 
 /// Whether the caller is signed in and may add work packages to `project_id`: what
 /// [`new_form_core`] requires before it opens the form for a fixed project.
@@ -749,6 +762,22 @@ async fn rail_may_add<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, project_id: i64
     ) {
         (Ok(active), Ok(principal)) => write_guard::may(&principal, active, ADD_WORK_PACKAGES),
         _ => false,
+    }
+}
+
+/// Whether the caller may add work packages in at least one project, for the global list:
+/// [`rail_may_add`] for some project, answered from [`WpStore::add_grants`] in at most two
+/// queries. An admin may add in any of `active`; anyone else in the active projects their
+/// roles grant it in. A store fault hides the icon and is logged.
+async fn rail_may_add_anywhere<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, active: &[i64]) -> bool {
+    match store.add_grants(ctx.who, ctx.allow_anonymous).await {
+        Ok(write_guard::AddGrants::Nobody) => false,
+        Ok(write_guard::AddGrants::Admin) => !active.is_empty(),
+        Ok(write_guard::AddGrants::Projects(ids)) => !ids.is_empty(),
+        Err(e) => {
+            tracing::warn!(error = %e, "dual page rail: add permission not checked");
+            false
+        }
     }
 }
 
@@ -769,7 +798,7 @@ async fn rail_tools<S: WpStore>(
     let mut tools = Vec::new();
     if let Some(id) = selected {
         let (may_edit, may_delete) = if signed_in {
-            wp_edit_delete_rights(store, ctx, id).await
+            wp_edit_delete_rights(store, ctx, id, "dual page rail").await
         } else {
             (false, false)
         };
@@ -794,18 +823,21 @@ async fn rail_tools<S: WpStore>(
         });
     }
     if let Some(new) = new {
-        let mut may_add = false;
-        for project_id in new.candidates.iter().take(RAIL_ADD_PROBE_LIMIT) {
-            if rail_may_add(store, ctx, *project_id).await {
-                may_add = true;
-                break;
-            }
-        }
+        let (may_add, href) = match new {
+            RailNew::Project(id) => (
+                rail_may_add(store, ctx, id).await,
+                format!("/work_packages/new?project_id={id}"),
+            ),
+            RailNew::Global { active } => (
+                rail_may_add_anywhere(store, ctx, &active).await,
+                "/work_packages/new".to_string(),
+            ),
+        };
         if may_add {
             tools.push(RailTool {
                 icon: "➕",
                 label: "New work package",
-                href: new.href,
+                href,
             });
         }
     }
@@ -980,12 +1012,14 @@ pub async fn work_package_detail(
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
     let toolbar = wp_detail_toolbar(&PgWpStore { pool: pool.clone() }, &ctx, id).await;
-    Html(page_shell_at(
-        "/",
-        &format!("Work package #{id} — {}", esc(&wp.subject)),
-        &format!("{toolbar}<main>{fragment}</main>"),
-    ))
-    .into_response()
+    private_no_store(
+        Html(page_shell_at(
+            "/",
+            &format!("Work package #{id} — {}", esc(&wp.subject)),
+            &format!("{toolbar}<main>{fragment}</main>"),
+        ))
+        .into_response(),
+    )
 }
 
 /// Which part of the detail grid a field lives in.
@@ -2399,9 +2433,8 @@ pub async fn work_package_list(
     let two = render_wp_preview(&page.items, &names, &scope, open, sort, &view);
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
-    let new = RailNew {
-        href: "/work_packages/new".to_string(),
-        candidates: tables
+    let new = RailNew::Global {
+        active: tables
             .projects
             .iter()
             .filter(|p| p.active)
@@ -2417,14 +2450,16 @@ pub async fn work_package_list(
         )
         .await,
     );
-    Html(page_shell_duo_at(
-        "/work_packages",
-        "Work packages",
-        &one,
-        &two,
-        &rail,
-    ))
-    .into_response()
+    private_no_store(
+        Html(page_shell_duo_at(
+            "/work_packages",
+            "Work packages",
+            &one,
+            &two,
+            &rail,
+        ))
+        .into_response(),
+    )
 }
 
 /// GET `/projects/:id/work_packages` — one project's open work packages, as
@@ -2480,10 +2515,7 @@ pub async fn project_work_package_list(
     let two = render_wp_preview(&page.items, &names, &scope, open, sort, &view);
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
-    let new = RailNew {
-        href: format!("/work_packages/new?project_id={id}"),
-        candidates: vec![id],
-    };
+    let new = RailNew::Project(id);
     let rail = render_rail_tools(
         &rail_tools(
             &PgWpStore { pool: pool.clone() },
@@ -2493,14 +2525,16 @@ pub async fn project_work_package_list(
         )
         .await,
     );
-    Html(page_shell_duo_at(
-        "/projects",
-        &format!("Work packages — {}", esc(&project.name)),
-        &one,
-        &two,
-        &rail,
-    ))
-    .into_response()
+    private_no_store(
+        Html(page_shell_duo_at(
+            "/projects",
+            &format!("Work packages — {}", esc(&project.name)),
+            &one,
+            &two,
+            &rail,
+        ))
+        .into_response(),
+    )
 }
 
 /// The list's data rule, shared by every renderer over a list's rows: only the
@@ -6154,6 +6188,33 @@ mod write_path_tests {
                 Some(_) => Principal::Anonymous { allowed: false },
             })
         }
+        async fn add_grants(
+            &self,
+            who: Option<&Who>,
+            _allow_anonymous: bool,
+        ) -> Result<write_guard::AddGrants, StoreError> {
+            use write_guard::AddGrants;
+            if self.principal_fails {
+                return Err(StoreError("boom".into()));
+            }
+            if !matches!(who, Some(Who::Caller { .. })) {
+                return Ok(AddGrants::Nobody);
+            }
+            if self.admin {
+                return Ok(AddGrants::Admin);
+            }
+            if !self.active.clone()? {
+                return Ok(AddGrants::Projects(vec![]));
+            }
+            let mut ids: Vec<i64> = self
+                .memberships
+                .iter()
+                .filter(|(_, perms)| perms.contains(mutation::ADD_WORK_PACKAGES))
+                .map(|(id, _)| *id)
+                .collect();
+            ids.sort_unstable();
+            Ok(AddGrants::Projects(ids))
+        }
         async fn edit_options(&self) -> EditOptions {
             EditOptions::default()
         }
@@ -7009,10 +7070,7 @@ mod write_path_tests {
     }
 
     fn project_new() -> Option<RailNew> {
-        Some(RailNew {
-            href: format!("/work_packages/new?project_id={PROJECT}"),
-            candidates: vec![PROJECT],
-        })
+        Some(RailNew::Project(PROJECT))
     }
 
     #[tokio::test]
@@ -7126,29 +7184,134 @@ mod write_path_tests {
         assert!(offered_any, "offered to someone, or this proves nothing");
     }
 
+    /// On the global list the rail offers New exactly when the new form opens for some
+    /// active project: the global answer agrees with the per-project one.
     #[tokio::test]
-    async fn the_global_rail_offers_new_when_any_project_accepts_an_add() {
+    async fn the_global_rail_offers_new_exactly_when_some_projects_new_form_opens() {
         let alice = alice();
-        let fake = Fake::new().member_of(OTHER_PROJECT, &[mutation::ADD_WORK_PACKAGES]);
-        let global = |candidates: Vec<i64>| {
-            Some(RailNew {
-                href: "/work_packages/new".to_string(),
-                candidates,
-            })
-        };
+        let none = HeaderMap::new();
+        let adder = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let elsewhere = Fake::new().member_of(OTHER_PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        let editor = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let mut archived = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        archived.active = Ok(false);
+        let mut admin = Fake::new();
+        admin.admin = true;
+        let mut broken = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        broken.principal_fails = true;
+        let cases: [(&str, &Fake, Option<&Who>, bool); 8] = [
+            ("may add in the first project", &adder, Some(&alice), true),
+            ("may add only in the second", &elsewhere, Some(&alice), true),
+            ("may only edit", &editor, Some(&alice), false),
+            ("archived projects", &archived, Some(&alice), false),
+            ("admin", &admin, Some(&alice), true),
+            ("signed out", &adder, None, false),
+            ("signed out admin", &admin, None, false),
+            ("store fault", &broken, Some(&alice), false),
+        ];
+        let mut offered_any = false;
+        let mut refused_any = false;
+        for (label, fake, who, expect) in cases {
+            // The active projects the list knows: none when every project is archived.
+            let active: Vec<i64> = if fake.active == Ok(true) {
+                vec![PROJECT, OTHER_PROJECT]
+            } else {
+                vec![]
+            };
+            let mut opens = false;
+            for id in &active {
+                let query = HashMap::from([("project_id".to_string(), id.to_string())]);
+                opens |= new_form_core(fake, &ctx(who, &none, false), &query, &[])
+                    .await
+                    .status()
+                    == StatusCode::OK;
+            }
+            let rail = rail_for(fake, who, false, None, Some(RailNew::Global { active })).await;
+            let offered = rail.contains("href=\"/work_packages/new\"");
+            assert_eq!(offered, expect, "{label}: {rail}");
+            assert_eq!(offered, opens, "{label}: rail and forms disagree");
+            offered_any |= offered;
+            refused_any |= !offered;
+        }
+        assert!(offered_any && refused_any, "both outcomes occur");
+        // An admin with no active project has nowhere to add.
         let rail = rail_for(
-            &fake,
+            &admin,
             Some(&alice),
             false,
             None,
-            global(vec![PROJECT, OTHER_PROJECT]),
+            Some(RailNew::Global { active: vec![] }),
         )
         .await;
-        assert!(rail.contains("href=\"/work_packages/new\""), "{rail}");
-        let rail = rail_for(&fake, Some(&alice), false, None, global(vec![PROJECT])).await;
         assert!(!rail.contains("/new"), "{rail}");
-        let rail = rail_for(&fake, Some(&alice), false, None, global(vec![])).await;
-        assert!(!rail.contains("/new"), "{rail}");
+    }
+
+    /// The rail's Edit and Delete are present exactly when the edit form and the
+    /// delete confirmation open.
+    #[tokio::test]
+    async fn the_rail_offers_edit_and_delete_exactly_when_their_pages_open() {
+        let alice = alice();
+        let none = HeaderMap::new();
+        let both = Fake::new().member_of(
+            PROJECT,
+            &[EDIT_WORK_PACKAGES, mutation::DELETE_WORK_PACKAGES],
+        );
+        let edit_only = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let delete_only = Fake::new().member_of(PROJECT, &[mutation::DELETE_WORK_PACKAGES]);
+        let elsewhere = Fake::new().member_of(
+            OTHER_PROJECT,
+            &[EDIT_WORK_PACKAGES, mutation::DELETE_WORK_PACKAGES],
+        );
+        let mut admin = Fake::new();
+        admin.admin = true;
+        let cases: [(&str, &Fake, Option<&Who>, bool, bool, bool); 7] = [
+            ("edit and delete", &both, Some(&alice), false, true, true),
+            ("edit only", &edit_only, Some(&alice), false, true, false),
+            (
+                "delete only",
+                &delete_only,
+                Some(&alice),
+                false,
+                false,
+                true,
+            ),
+            (
+                "rights elsewhere",
+                &elsewhere,
+                Some(&alice),
+                false,
+                false,
+                false,
+            ),
+            ("admin", &admin, Some(&alice), false, true, true),
+            ("signed out", &both, None, false, false, false),
+            ("demo anonymous", &both, None, true, false, false),
+        ];
+        let (mut edit_seen, mut delete_seen) = ([false; 2], [false; 2]);
+        for (label, fake, who, anon, expect_edit, expect_delete) in cases {
+            let cx = ctx(who, &none, anon);
+            let edit_opens = edit_form_core(fake, 101, &cx).await.status() == StatusCode::OK;
+            let delete_opens = delete_form_core(fake, 101, &cx).await.status() == StatusCode::OK;
+            let rail = rail_for(fake, who, anon, Some(101), None).await;
+            let edit = rail.contains("href=\"/work_packages/101/edit\"");
+            let delete = rail.contains("href=\"/work_packages/101/delete\"");
+            assert_eq!(
+                (edit, delete),
+                (expect_edit, expect_delete),
+                "{label}: {rail}"
+            );
+            assert_eq!(edit, edit_opens, "{label}: rail and edit form disagree");
+            assert_eq!(
+                delete, delete_opens,
+                "{label}: rail and delete page disagree"
+            );
+            edit_seen[usize::from(edit)] = true;
+            delete_seen[usize::from(delete)] = true;
+        }
+        assert!(
+            edit_seen == [true; 2] && delete_seen == [true; 2],
+            "both outcomes occur"
+        );
     }
 
     #[tokio::test]
@@ -7195,6 +7358,47 @@ mod write_path_tests {
         assert_eq!(selected_wp(&rows, &names, Some(101)), Some(101));
         assert_eq!(selected_wp(&rows, &names, Some(999)), None);
         assert_eq!(selected_wp(&rows, &names, None), None);
+    }
+
+    /// A work package of the page whose status is closed is not in the list's open
+    /// rows, so it is not a selection (the right plane shows the overview for it).
+    #[test]
+    fn a_closed_work_package_is_not_a_selection() {
+        let status = |id: i64, is_closed: bool| StatusRow {
+            id,
+            name: format!("s{id}"),
+            is_closed,
+            is_default: false,
+            is_readonly: false,
+            position: id as i32,
+            default_done_ratio: 0,
+            color_id: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let tables = WpListTables {
+            statuses: vec![status(1, false), status(2, true)],
+            types: vec![],
+            users: vec![],
+            projects: vec![],
+            priorities: vec![],
+        };
+        let names = tables.names();
+        let open_wp = wp();
+        let mut closed_wp = wp();
+        closed_wp.id = 102;
+        closed_wp.status_id = 2;
+        let rows = vec![open_wp, closed_wp];
+        assert_eq!(selected_wp(&rows, &names, Some(101)), Some(101));
+        assert_eq!(selected_wp(&rows, &names, Some(102)), None);
+    }
+
+    /// The per-user pages are marked `private, no-store`. (The list and detail handlers
+    /// need Postgres, so there is no handler-level test; they all wrap their page in this.)
+    #[test]
+    fn per_user_pages_are_private_and_not_stored() {
+        let resp = private_no_store(Html("x").into_response());
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-store");
     }
 
     #[tokio::test]

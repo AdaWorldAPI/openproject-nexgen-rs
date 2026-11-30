@@ -155,6 +155,36 @@ impl MemberRepository {
         }
     }
 
+    /// Ids of the active projects in which `user_id` holds `permission` through a project
+    /// membership, in one query. It is the set [`Self::find_by_project_and_user`] plus
+    /// `RoleRepository::get_permissions` would give project by project: the member row is
+    /// the project's own (`entity_type IS NULL`), its roles come from `member_roles`, and
+    /// their permissions from `role_permissions`. An archived project is left out.
+    pub async fn active_project_ids_with_permission(
+        &self,
+        user_id: i64,
+        permission: &str,
+    ) -> Result<Vec<i64>, RepositoryError> {
+        let ids = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT DISTINCT p.id
+            FROM members m
+            JOIN projects p ON p.id = m.project_id
+            JOIN member_roles mr ON mr.member_id = m.id
+            JOIN role_permissions rp ON rp.role_id = mr.role_id
+            WHERE m.user_id = $1 AND m.entity_type IS NULL
+              AND p.active AND rp.permission = $2
+            ORDER BY p.id
+            "#,
+        )
+        .bind(user_id)
+        .bind(permission)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(ids)
+    }
+
     /// Find global members (not scoped to a project)
     pub async fn find_global(&self) -> Result<Vec<MemberWithRoles>, RepositoryError> {
         let members = sqlx::query_as::<_, MemberRow>(
