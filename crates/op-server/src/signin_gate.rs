@@ -183,9 +183,10 @@ fn who_html(actor: &str, role: &str) -> String {
     format!(
         "<span class=\"topnav-who\" style=\"margin-left:auto\">{} · {}</span>\
 <form method=\"post\" action=\"/auth/logout\" style=\"margin:0\">\
-<button type=\"submit\">Sign out</button></form>",
+<button type=\"submit\">{}</button></form>",
         esc(actor),
-        esc(role)
+        esc(role),
+        esc(crate::i18n::t("label_logout"))
     )
 }
 

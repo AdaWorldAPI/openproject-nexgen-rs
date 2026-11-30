@@ -25,6 +25,18 @@
       "en": "Work package read-only",
       "de": "Arbeitspakete schreibgeschützt"
     },
+    "activerecord.attributes.time_entry.activity": {
+      "en": "Activity",
+      "de": "Aktivität"
+    },
+    "activerecord.attributes.time_entry.comments": {
+      "en": "Comment",
+      "de": "Kommentar"
+    },
+    "activerecord.attributes.time_entry.entity": {
+      "en": "Logged for",
+      "de": "Geloggt für"
+    },
     "activerecord.attributes.time_entry.hours": {
       "en": "Hours",
       "de": "Stunden"
@@ -93,6 +105,50 @@
       "en": "Remaining work",
       "de": "Verbleibender Aufwand"
     },
+    "activerecord.errors.messages.before_or_equal_to": {
+      "en": "must be before or equal to %{date}.",
+      "de": "muss vor oder gleich %{date} sein."
+    },
+    "activerecord.errors.messages.blank": {
+      "en": "can't be blank.",
+      "de": "muss ausgefüllt werden."
+    },
+    "activerecord.errors.messages.does_not_exist": {
+      "en": "does not exist.",
+      "de": "existiert nicht."
+    },
+    "activerecord.errors.messages.error_unauthorized": {
+      "en": "may not be accessed.",
+      "de": "kann nicht zugegriffen werden."
+    },
+    "activerecord.errors.messages.inclusion": {
+      "en": "is not set to one of the allowed values.",
+      "de": "ist nicht auf einen erlaubten Wert gesetzt."
+    },
+    "activerecord.errors.messages.invalid": {
+      "en": "is invalid.",
+      "de": "ist ungültig."
+    },
+    "activerecord.errors.messages.too_long": {
+      "en": "is too long (maximum is %{count} characters).",
+      "de": "ist zu lang (nicht mehr als %{count} Zeichen)."
+    },
+    "activerecord.errors.models.time_entry.attributes.base.cannot_log_for_this_work_package": {
+      "en": "You don't have permissions to log time for this work package.",
+      "de": "You don't have permissions to log time for this work package."
+    },
+    "activerecord.errors.models.time_entry.attributes.entity.blank": {
+      "en": "Logged for can't be blank.",
+      "de": "Das Feld darf nicht leer sein."
+    },
+    "activerecord.errors.models.work_package.attributes.parent.cannot_be_in_another_project": {
+      "en": "cannot be in another project.",
+      "de": "darf nicht in einem anderen Projekt sein."
+    },
+    "activerecord.errors.models.work_package.attributes.parent.cannot_be_milestone": {
+      "en": "cannot be a milestone.",
+      "de": "darf kein Meilenstein sein."
+    },
     "activerecord.models.issue_priority": {
       "en": {
         "one": "Priority",
@@ -136,6 +192,10 @@
     "activities.work_packages.activity_tab.no_results_title_text": {
       "en": "No activity to display",
       "de": "Keine Aktivität anzuzeigen"
+    },
+    "api_v3.errors.validation.invalid_user_assigned_to_work_package": {
+      "en": "The chosen user is not allowed to be '%{property}' for this work package.",
+      "de": "Der gewählte Nutzer darf dem Arbeitspaket nicht als '%{property}' zugewiesen werden."
     },
     "attributes.active": {
       "en": "Active",
@@ -253,6 +313,10 @@
       "en": "Edit",
       "de": "Bearbeiten"
     },
+    "button_log_time": {
+      "en": "Log",
+      "de": "Buchen"
+    },
     "button_save": {
       "en": "Save",
       "de": "Speichern"
@@ -264,6 +328,10 @@
     "button_watch": {
       "en": "Watch",
       "de": "Beobachten"
+    },
+    "caption_log_time_dialog": {
+      "en": "Log time",
+      "de": "Zeit buchen"
     },
     "date.abbr_day_names.0": {
       "en": "Sun",
@@ -363,6 +431,10 @@
       "en": "Calendar",
       "de": "Kalender"
     },
+    "label_logout": {
+      "en": "Sign out",
+      "de": "Abmelden"
+    },
     "label_next": {
       "en": "Next",
       "de": "Weiter"
@@ -374,6 +446,10 @@
     "label_overview": {
       "en": "Overview",
       "de": "Übersicht"
+    },
+    "label_please_login": {
+      "en": "Please log in",
+      "de": "Anmelden"
     },
     "label_previous": {
       "en": "Previous",
@@ -431,6 +507,14 @@
       "en": "The page you were trying to access doesn't exist or has been removed.",
       "de": "Die von Ihnen aufgerufene Seite existiert nicht oder ist verschoben worden."
     },
+    "notice_internal_server_error": {
+      "en": "An error occurred on the page you were trying to access. If you continue to experience problems please contact your %{app_title} administrator for assistance.",
+      "de": "Auf der von Ihnen aufgerufenen Seite ist ein Fehler aufgetreten. Kontaktieren Sie bitte Ihren %{app_title} Administrator, wenn Sie wiederholt Probleme mit dem Aufrufen der Seite haben."
+    },
+    "notice_not_authorized": {
+      "en": "You are not authorized to access this page.",
+      "de": "Sie sind nicht berechtigt, auf diese Seite zuzugreifen."
+    },
     "permission_edit_project": {
       "en": "Edit project",
       "de": "Projekt bearbeiten"
@@ -462,6 +546,10 @@
     "text_journal_set_to": {
       "en": "%{label} set to %{value}",
       "de": "%{label} wurde auf %{value} gesetzt"
+    },
+    "text_work_packages_destroy_confirmation": {
+      "en": "Are you sure you want to delete the selected work package(s)?",
+      "de": "Sind Sie sicher, dass Sie die ausgewählten Arbeitspakete löschen möchten?"
     },
     "work_package_relations_tab.index.blankslate_heading": {
       "en": "No relations",

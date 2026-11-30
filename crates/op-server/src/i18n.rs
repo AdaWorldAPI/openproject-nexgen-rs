@@ -8,11 +8,17 @@
 //!
 //! # Which locale
 //!
-//! One locale per server process: [`Locale::De`] unless the environment variable
-//! `OP_LOCALE` is `en`. The value is read once. A per-request choice
-//! (`Accept-Language`, a user setting) is not wired: the handlers render
-//! synchronously from this module and have no request-scoped context to carry a
-//! locale through yet (see ADR 0006).
+//! The process default is [`Locale::De`] unless the environment variable
+//! `OP_LOCALE` is `en`. The value is read once.
+//!
+//! A request may choose its own locale from `Accept-Language`, but only when the
+//! server is started with `OP_LOCALE_ACCEPT_LANGUAGE=1`: [`locale_middleware`]
+//! then runs the request in a tokio task-local ([`with_request_locale`]), so the
+//! choice survives every `await` of the handler and never leaks to another
+//! request. Off (the default) every request renders in the process locale, so an
+//! English browser still sees German. OpenProject's own order is the user's
+//! `language`, then the first `Accept-Language` entry, then the instance
+//! default; the port has no per-user language yet (see ADR 0006).
 //!
 //! # Lookup
 //!
@@ -131,10 +137,19 @@ thread_local! {
     static OVERRIDE: Cell<Option<Locale>> = const { Cell::new(None) };
 }
 
-/// The locale in force on this thread.
+tokio::task_local! {
+    /// The locale a request chose (see [`with_request_locale`]).
+    static REQUEST_LOCALE: Locale;
+}
+
+/// The locale in force on this thread or request: a thread override (tests),
+/// else the locale the request chose, else the process locale.
 #[must_use]
 pub fn current() -> Locale {
     if let Some(l) = OVERRIDE.with(Cell::get) {
+        return l;
+    }
+    if let Ok(l) = REQUEST_LOCALE.try_with(|l| *l) {
         return l;
     }
     #[cfg(test)]
@@ -152,6 +167,99 @@ pub fn current() -> Locale {
 #[cfg(test)]
 pub fn production_locale(env_value: Option<&str>) -> Locale {
     Locale::from_env_value(env_value)
+}
+
+/// Runs `fut` with `locale` as the current locale of that task. The locale is
+/// carried across `await` points (a thread-local would not be: the task may
+/// resume on another worker thread).
+pub async fn with_request_locale<F: std::future::Future>(locale: Locale, fut: F) -> F::Output {
+    REQUEST_LOCALE.scope(locale, fut).await
+}
+
+impl Locale {
+    /// The locale an `Accept-Language` header asks for, the way OpenProject's
+    /// `SetLocalizationService` reads it: the entries are ordered by q-value (a
+    /// stable sort, so equal q keeps header order), only the first is looked at,
+    /// and it matches by its language prefix (`de-AT` is `de`). `None` when that
+    /// first entry is not a supported language (the caller then uses the
+    /// default); a later entry is not tried.
+    #[must_use]
+    pub fn from_accept_language(header: &str) -> Option<Self> {
+        let mut entries: Vec<(String, f32)> = header
+            .split(',')
+            .filter_map(|part| {
+                let part = part.trim();
+                let (tag, q) = match part.split_once(';') {
+                    None => (part, 1.0),
+                    Some((tag, rest)) => {
+                        let q = rest.trim().strip_prefix("q=")?.trim().parse::<f32>().ok()?;
+                        (tag.trim(), q)
+                    }
+                };
+                (!tag.is_empty() && !tag.contains(char::is_whitespace))
+                    .then(|| (tag.to_ascii_lowercase(), q))
+            })
+            .collect();
+        entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let first = &entries.first()?.0;
+        match first.split('-').next()? {
+            "de" => Some(Self::De),
+            "en" => Some(Self::En),
+            _ => None,
+        }
+    }
+}
+
+/// Whether requests may choose their locale (`OP_LOCALE_ACCEPT_LANGUAGE=1`), read once.
+fn accept_language_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("OP_LOCALE_ACCEPT_LANGUAGE")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("1" | "true" | "yes")
+        )
+    })
+}
+
+/// The locale a request renders in: its `Accept-Language` when `enabled` and the
+/// header names a supported language, else `fallback`.
+#[must_use]
+pub fn locale_for_request(
+    headers: &axum::http::HeaderMap,
+    enabled: bool,
+    fallback: Locale,
+) -> Locale {
+    if !enabled {
+        return fallback;
+    }
+    headers
+        .get(axum::http::header::ACCEPT_LANGUAGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(Locale::from_accept_language)
+        .unwrap_or(fallback)
+}
+
+/// Axum middleware: runs the request in its locale (see [`locale_for_request`]) and
+/// marks the response `Vary: Accept-Language` when the choice was open.
+pub async fn locale_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let enabled = accept_language_enabled();
+    let locale = locale_for_request(req.headers(), enabled, process_locale());
+    let mut resp = with_request_locale(locale, next.run(req)).await;
+    if enabled {
+        resp.headers_mut().append(
+            axum::http::header::VARY,
+            axum::http::HeaderValue::from_static("Accept-Language"),
+        );
+    }
+    resp
 }
 
 /// Makes `locale` the current locale on this thread until the guard drops.
@@ -217,6 +325,38 @@ pub fn tl(key: &'static str, legacy_en: &'static str) -> &'static str {
             .and_then(|r| r.de.as_ref())
             .map_or(legacy_en, |f| f.pick(None)),
     }
+}
+
+/// The text for a message composed per language: `en` as the port wrote it, and
+/// in German whatever `de` builds from OpenProject's own keys. For a sentence
+/// that has no key of its own, where the English wording must not change.
+#[must_use]
+pub fn by_locale(en: String, de: impl FnOnce() -> String) -> String {
+    match current() {
+        Locale::En => en,
+        Locale::De => de(),
+    }
+}
+
+/// A Rails full error message, `errors.format` = `%{attribute} %{message}`: the
+/// attribute's name (`activerecord.attributes.<model>.<attribute>`) and the
+/// message (`activerecord.errors.messages.<code>`, or a model-specific key)
+/// joined by one space. `args` fill the message's own `%{...}` placeholders
+/// (`%{count}`, `%{date}`). Rails and `rails-i18n` define the format itself; it
+/// is the same in English and German, so it is not a harvested key.
+#[must_use]
+pub fn full_message(
+    attribute_key: &'static str,
+    message_key: &'static str,
+    args: &[(&str, &str)],
+) -> String {
+    interp(
+        "%{attribute} %{message}",
+        &[
+            ("attribute", t(attribute_key)),
+            ("message", &interp(t(message_key), args)),
+        ],
+    )
 }
 
 /// [`t`] with the first letter upper-cased (OpenProject's `upcase_first`).
@@ -531,6 +671,62 @@ mod tests {
             ("activerecord.models.relation", "Relations"),
             ("activerecord.models.time_entry", "Time entries"),
             ("activerecord.models.issue_priority", "Priorities"),
+            ("caption_log_time_dialog", "Log time"),
+            ("button_log_time", "Log"),
+            ("activerecord.attributes.time_entry.spent_on", "Date"),
+            ("activerecord.attributes.time_entry.hours", "Hours"),
+            ("activerecord.attributes.time_entry.activity", "Activity"),
+            ("activerecord.attributes.time_entry.comments", "Comment"),
+            ("activerecord.attributes.time_entry.entity", "Logged for"),
+            ("activerecord.errors.messages.blank", "can't be blank."),
+            ("activerecord.errors.messages.invalid", "is invalid."),
+            (
+                "activerecord.errors.messages.too_long",
+                "is too long (maximum is %{count} characters).",
+            ),
+            (
+                "activerecord.errors.messages.inclusion",
+                "is not set to one of the allowed values.",
+            ),
+            (
+                "activerecord.errors.messages.before_or_equal_to",
+                "must be before or equal to %{date}.",
+            ),
+            ("activerecord.errors.messages.does_not_exist", "does not exist."),
+            (
+                "activerecord.errors.messages.error_unauthorized",
+                "may not be accessed.",
+            ),
+            (
+                "activerecord.errors.models.time_entry.attributes.base.cannot_log_for_this_work_package",
+                "You don't have permissions to log time for this work package.",
+            ),
+            (
+                "activerecord.errors.models.time_entry.attributes.entity.blank",
+                "Logged for can't be blank.",
+            ),
+            (
+                "activerecord.errors.models.work_package.attributes.parent.cannot_be_milestone",
+                "cannot be a milestone.",
+            ),
+            (
+                "activerecord.errors.models.work_package.attributes.parent.cannot_be_in_another_project",
+                "cannot be in another project.",
+            ),
+            (
+                "api_v3.errors.validation.invalid_user_assigned_to_work_package",
+                "The chosen user is not allowed to be '%{property}' for this work package.",
+            ),
+            ("label_please_login", "Please log in"),
+            ("label_logout", "Sign out"),
+            (
+                "notice_not_authorized",
+                "You are not authorized to access this page.",
+            ),
+            (
+                "text_work_packages_destroy_confirmation",
+                "Are you sure you want to delete the selected work package(s)?",
+            ),
         ];
         for (key, english) in old {
             assert_eq!(t(key), *english, "{key}");
@@ -596,6 +792,22 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&f).unwrap();
+            // A key passed on as a plain literal (`full_message`'s arguments, the
+            // attribute-name constants) is checked too: the two long prefixes only
+            // ever start a key.
+            for (at, _) in text
+                .match_indices("\"activerecord.")
+                .chain(text.match_indices("\"api_v3."))
+            {
+                let rest = &text[at + 1..];
+                let key = &rest[..rest.find('"').unwrap()];
+                assert!(
+                    table().keys.contains_key(key),
+                    "{}: key `{key}` is not in data/locale.json",
+                    f.display()
+                );
+                checked += 1;
+            }
             for needle in ["t(\"", "tl(\"", "tu(\"", "tn(\""] {
                 for (at, _) in text.match_indices(needle) {
                     let prev = text[..at].chars().next_back();
@@ -621,6 +833,148 @@ mod tests {
         for d in 0..7 {
             assert!(!abbr_day_name(d).starts_with("date."), "day {d}");
         }
+    }
+
+    /// A Rails full message is `%{attribute} %{message}`; the words come from the
+    /// two keys in the current language.
+    #[test]
+    fn a_full_message_is_the_attribute_then_the_message() {
+        let hours = "activerecord.attributes.time_entry.hours";
+        let blank = "activerecord.errors.messages.blank";
+        let _g = use_locale(Locale::En);
+        assert_eq!(full_message(hours, blank, &[]), "Hours can't be blank.");
+        assert_eq!(
+            full_message(
+                "activerecord.attributes.time_entry.comments",
+                "activerecord.errors.messages.too_long",
+                &[("count", "1000")]
+            ),
+            "Comment is too long (maximum is 1000 characters)."
+        );
+        drop(_g);
+        let _g = use_locale(Locale::De);
+        assert_eq!(
+            full_message(hours, blank, &[]),
+            "Stunden muss ausgefüllt werden.",
+            "the exact German of de.yml, joined by errors.format"
+        );
+        assert_eq!(
+            full_message(
+                "activerecord.attributes.time_entry.comments",
+                "activerecord.errors.messages.too_long",
+                &[("count", "1000")]
+            ),
+            "Kommentar ist zu lang (nicht mehr als 1000 Zeichen)."
+        );
+        assert_eq!(
+            full_message(
+                "activerecord.attributes.time_entry.spent_on",
+                "activerecord.errors.messages.before_or_equal_to",
+                &[("date", "9999-12-31")]
+            ),
+            "Datum muss vor oder gleich 9999-12-31 sein."
+        );
+    }
+
+    #[test]
+    fn german_texts_of_the_refusals_are_openprojects_own() {
+        let _g = use_locale(Locale::De);
+        assert_eq!(
+            t("notice_not_authorized"),
+            "Sie sind nicht berechtigt, auf diese Seite zuzugreifen."
+        );
+        assert_eq!(t("caption_log_time_dialog"), "Zeit buchen");
+        assert_eq!(t("button_log_time"), "Buchen");
+        assert_eq!(t("label_please_login"), "Anmelden");
+        assert_eq!(t("label_logout"), "Abmelden");
+        // `tl`: English keeps the port's word, German takes OpenProject's.
+        assert_eq!(
+            tl("notice_not_authorized", "You are not allowed to do that."),
+            "Sie sind nicht berechtigt, auf diese Seite zuzugreifen."
+        );
+        assert_eq!(tl("label_project_plural", "projects"), "Projekte");
+        drop(_g);
+        let _g = use_locale(Locale::En);
+        assert_eq!(
+            tl("notice_not_authorized", "You are not allowed to do that."),
+            "You are not allowed to do that."
+        );
+        assert_eq!(tl("label_project_plural", "projects"), "projects");
+    }
+
+    #[test]
+    fn by_locale_builds_german_only_in_german() {
+        let _g = use_locale(Locale::En);
+        assert_eq!(by_locale("en".to_string(), || panic!("not built")), "en");
+        drop(_g);
+        let _g = use_locale(Locale::De);
+        assert_eq!(by_locale("en".to_string(), || "de".to_string()), "de");
+    }
+
+    #[test]
+    fn accept_language_is_read_like_openproject_reads_it() {
+        use Locale::{De, En};
+        let l = Locale::from_accept_language;
+        assert_eq!(l("de"), Some(De));
+        assert_eq!(l("en-US,en;q=0.9"), Some(En));
+        assert_eq!(l("de-AT,de;q=0.9,en;q=0.5"), Some(De), "prefix match");
+        assert_eq!(
+            l("en;q=0.5, de;q=0.9"),
+            Some(De),
+            "ordered by q, not by position"
+        );
+        assert_eq!(l("DE-ch"), Some(De), "case folded");
+        // Only the first entry counts: OpenProject does not try the next one.
+        assert_eq!(l("fr,de;q=0.5"), None);
+        assert_eq!(l("fr"), None);
+        assert_eq!(l(""), None);
+        assert_eq!(l("*"), None);
+        assert_eq!(l("de;q=x"), None, "an unreadable q drops the entry");
+    }
+
+    #[test]
+    fn a_request_picks_its_language_only_when_enabled() {
+        use axum::http::{header, HeaderMap, HeaderValue};
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::ACCEPT_LANGUAGE,
+            HeaderValue::from_static("en-US,en"),
+        );
+        assert_eq!(locale_for_request(&h, true, Locale::De), Locale::En);
+        assert_eq!(
+            locale_for_request(&h, false, Locale::De),
+            Locale::De,
+            "off: an English browser still gets the process locale"
+        );
+        h.insert(header::ACCEPT_LANGUAGE, HeaderValue::from_static("fr"));
+        assert_eq!(locale_for_request(&h, true, Locale::De), Locale::De);
+        assert_eq!(
+            locale_for_request(&HeaderMap::new(), true, Locale::De),
+            Locale::De
+        );
+    }
+
+    /// The request's locale is a task-local: it survives an `await` that moves the
+    /// task to another worker thread, which a thread-local would not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_request_locale_survives_awaits_and_does_not_leak() {
+        let mut tasks = Vec::new();
+        for i in 0..16 {
+            let want = if i % 2 == 0 { Locale::De } else { Locale::En };
+            tasks.push(tokio::spawn(with_request_locale(want, async move {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                    assert_eq!(current(), want, "task {i}");
+                }
+                t("button_save")
+            })));
+        }
+        for (i, task) in tasks.into_iter().enumerate() {
+            let text = task.await.unwrap();
+            assert_eq!(text, if i % 2 == 0 { "Speichern" } else { "Save" });
+        }
+        // Outside any request the test default applies again.
+        assert_eq!(current(), Locale::En);
     }
 
     #[test]

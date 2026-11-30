@@ -868,7 +868,8 @@ async fn tab_page(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Work package", "this page").into_response();
+        return not_connected_page(crate::i18n::t("label_work_package"), "this page")
+            .into_response();
     };
     let wp_repo = op_db::WorkPackageRepository::new(pool.clone());
     let wp = match lookup_wp(wp_repo.find_by_id(id).await) {
@@ -941,7 +942,8 @@ async fn tab_page(
         Html(page_shell_at(
             "/",
             &format!(
-                "Work package #{id} — {} — {}",
+                "{} #{id} — {} — {}",
+                crate::i18n::t("label_work_package"),
                 esc(&wp.subject),
                 tab.label()
             ),

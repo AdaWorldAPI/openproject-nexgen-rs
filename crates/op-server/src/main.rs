@@ -514,6 +514,9 @@ fn build_router_with(
             metrics,
             metrics::metrics_middleware,
         ))
+        // Outermost: every handler and the sign-in bar render in the request's locale
+        // (`OP_LOCALE_ACCEPT_LANGUAGE=1`; otherwise the process locale, German by default).
+        .layer(middleware::from_fn(i18n::locale_middleware))
 }
 
 /// Graceful shutdown signal handler

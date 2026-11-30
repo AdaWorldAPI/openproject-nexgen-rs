@@ -452,13 +452,18 @@ struct OwnedRow {
     is_group_head: bool,
 }
 
+/// The board's title: the product name and OpenProject's word for a board.
+fn board_title() -> String {
+    format!("OpenProject RS — {}", i18n::t("boards.label_board"))
+}
+
 /// GET `/` — the kanban board.
 pub async fn board_page(
     State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Html<String> {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("OpenProject RS — Board", "the board");
+        return not_connected_page(&board_title(), "the board");
     };
 
     let statuses = StatusRepository::new(pool.clone())
@@ -475,16 +480,20 @@ pub async fn board_page(
         .unwrap_or_default();
 
     let header = format!(
-        "<header><h1>OpenProject RS — Board</h1><p>{} work packages · {} projects · {} statuses</p></header>",
+        "<header><h1>{}</h1><p>{} {} · {} {} · {} {}</p></header>",
+        esc(&board_title()),
         wps.len(),
+        i18n::tl("label_work_package_plural", "work packages"),
         projects.len(),
+        i18n::tl("label_project_plural", "projects"),
         statuses.len(),
+        i18n::tl("label_status_plural", "statuses"),
     );
     let fragment = render_board(&statuses, &wps, &projects, sort_order(&query, "subject"));
 
     Html(page_shell_at(
         "/",
-        "OpenProject RS — Board",
+        &board_title(),
         &format!("{header}<main>{fragment}</main>"),
     ))
 }
@@ -848,7 +857,7 @@ async fn authorize_watch<S: WpStore>(
 ) -> Result<String, Response> {
     let mutation::Caller::Actor { login } = write_guard::caller_of(ctx.who, ctx.allow_anonymous)
     else {
-        return Err(forbidden(SIGN_IN_TO_WATCH));
+        return Err(sign_in_required(SIGN_IN_TO_WATCH));
     };
     let wp = lookup_wp(store.find_wp(id).await)?;
     let active = store
@@ -860,7 +869,9 @@ async fn authorize_watch<S: WpStore>(
         .await
         .map_err(internal_error)?;
     if !write_guard::may(&principal, active, VIEW_WORK_PACKAGES) {
-        return Err(forbidden("You are not allowed to watch this work package."));
+        return Err(not_authorized(
+            "You are not allowed to watch this work package.",
+        ));
     }
     Ok(login)
 }
@@ -1214,7 +1225,7 @@ pub async fn work_package_detail(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Work package", "this page").into_response();
+        return not_connected_page(i18n::t("label_work_package"), "this page").into_response();
     };
 
     // `Ok(None)` is 404; a database error is 500 (never collapsed into "not found").
@@ -1651,13 +1662,34 @@ fn forbidden(message: &str) -> Response {
     status_page(StatusCode::FORBIDDEN, "Forbidden", message)
 }
 
+/// The 403 for a caller who may not do what the page offers. English keeps the port's
+/// sentence (`legacy_en`); German is OpenProject's own refusal text
+/// (`notice_not_authorized`, what `render_403` shows).
+fn not_authorized(legacy_en: &'static str) -> Response {
+    forbidden(i18n::tl("notice_not_authorized", legacy_en))
+}
+
+/// The 403 for a signed-out caller who needs to sign in. English keeps the port's sentence;
+/// German is OpenProject's `label_please_login`.
+fn sign_in_required(legacy_en: &'static str) -> Response {
+    forbidden(i18n::tl("label_please_login", legacy_en))
+}
+
 /// Log a store failure and answer 500 without echoing the database error to the page.
 fn internal_error(e: impl std::fmt::Display) -> Response {
     tracing::error!("write path: store error: {e}");
+    // German is OpenProject's `notice_internal_server_error`, which names the application.
+    let message = i18n::interp(
+        i18n::tl(
+            "notice_internal_server_error",
+            "Something went wrong on the server.",
+        ),
+        &[("app_title", "OpenProject")],
+    );
     status_page(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Internal error",
-        "Something went wrong on the server.",
+        &message,
     )
 }
 
@@ -1732,8 +1764,10 @@ const SIGN_IN_TO_EDIT: &str =
 /// fault 500 without the database error echoed. Nothing else reaches a page from the boundary.
 fn mutation_error_page(e: MutationError) -> Response {
     match e {
-        MutationError::Unauthenticated => forbidden(SIGN_IN_TO_EDIT),
-        MutationError::Forbidden => forbidden("You are not allowed to edit this work package."),
+        MutationError::Unauthenticated => sign_in_required(SIGN_IN_TO_EDIT),
+        MutationError::Forbidden => {
+            not_authorized("You are not allowed to edit this work package.")
+        }
         MutationError::NotFound => work_package_not_found(),
         MutationError::Invalid(v) => internal_error(format!("{v:?}")),
         MutationError::Unresolved(m) | MutationError::Conflict(m) | MutationError::Store(m) => {
@@ -2171,7 +2205,7 @@ pub async fn work_package_new_form(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("New work package", "this page").into_response();
+        return not_connected_page(i18n::t("label_work_package_new"), "this page").into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -2208,7 +2242,7 @@ async fn new_form_core<S: WpStore>(
 ) -> Response {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
     if !matches!(caller, mutation::Caller::Actor { .. }) {
-        return forbidden(SIGN_IN_TO_EDIT);
+        return sign_in_required(SIGN_IN_TO_EDIT);
     }
     // `?parent_id=` opens the form for a child (`po:full_work_package_create.rb:55-56`): the
     // project is the parent's and the parent travels as a hidden field. The dates are NOT
@@ -2241,7 +2275,7 @@ async fn new_form_core<S: WpStore>(
                     return status_page(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "Parent refused",
-                        refusal.message(),
+                        &refusal.message(),
                     )
                 }
             }
@@ -2258,7 +2292,7 @@ async fn new_form_core<S: WpStore>(
             Err(_) => {
                 return status_page(
                     StatusCode::NOT_FOUND,
-                    "Project not found",
+                    &not_found_title(i18n::t("label_project")),
                     "No project has that id.",
                 );
             }
@@ -2277,7 +2311,7 @@ async fn new_form_core<S: WpStore>(
             (Err(e), _) | (_, Err(e)) => return internal_error(format!("{e:?}")),
         };
         if !allowed {
-            return forbidden(NOT_ALLOWED_TO_ADD);
+            return not_authorized(NOT_ALLOWED_TO_ADD);
         }
     }
 
@@ -2404,8 +2438,8 @@ async fn authorize_copy<M: mutation::MutationStore + GrantStore>(
 
 fn copy_refusal_page(r: CopyRefusal) -> Response {
     match r {
-        CopyRefusal::SignedOut => forbidden(SIGN_IN_TO_EDIT),
-        CopyRefusal::Forbidden => forbidden(NOT_ALLOWED_TO_COPY),
+        CopyRefusal::SignedOut => sign_in_required(SIGN_IN_TO_EDIT),
+        CopyRefusal::Forbidden => not_authorized(NOT_ALLOWED_TO_COPY),
         CopyRefusal::NotFound => work_package_not_found(),
         CopyRefusal::Store(e) => internal_error(e),
     }
@@ -2867,7 +2901,8 @@ pub async fn work_package_create(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("New work package", "this action").into_response();
+        return not_connected_page(i18n::t("label_work_package_new"), "this action")
+            .into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -2882,7 +2917,7 @@ async fn create_core<S: CreationStore + ParentStore + CopyStore + GrantStore>(
 ) -> Response {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
     if !matches!(caller, mutation::Caller::Actor { .. }) {
-        return forbidden(SIGN_IN_TO_EDIT);
+        return sign_in_required(SIGN_IN_TO_EDIT);
     }
     if !ctx.csrf_ok(form) {
         return forbidden("Missing or invalid form token. Reload the form and try again.");
@@ -2951,7 +2986,7 @@ async fn create_core<S: CreationStore + ParentStore + CopyStore + GrantStore>(
         match check_parent(store, &caller, by, parent_id).await {
             Ok(_) => {}
             Err(ParentRefusal::Store(e)) => return internal_error(e),
-            Err(refusal) => return create_unprocessable(form, &[refusal.message().to_string()]),
+            Err(refusal) => return create_unprocessable(form, &[refusal.message()]),
         }
     }
     match mutation::create(store, &caller, params).await {
@@ -2961,8 +2996,8 @@ async fn create_core<S: CreationStore + ParentStore + CopyStore + GrantStore>(
             }
             Redirect::to(&created_location(row.id, &dropped)).into_response()
         }
-        Err(MutationError::Unauthenticated) => forbidden(SIGN_IN_TO_EDIT),
-        Err(MutationError::Forbidden) => forbidden(NOT_ALLOWED_TO_ADD),
+        Err(MutationError::Unauthenticated) => sign_in_required(SIGN_IN_TO_EDIT),
+        Err(MutationError::Forbidden) => not_authorized(NOT_ALLOWED_TO_ADD),
         Err(MutationError::Invalid(v)) => create_unprocessable(form, &validation_lines(&v)),
         Err(MutationError::Unresolved(m)) => create_unprocessable(form, &[m]),
         Err(MutationError::NotFound) => status_page(
@@ -3008,9 +3043,11 @@ async fn check_assignee<S: CreationStore + CopyStore>(
     {
         Ok(None)
     } else {
-        Ok(Some(
-            "The chosen user is not allowed to be 'Assignee' for this work package.".to_string(),
-        ))
+        // `invalid_user_assigned_to_work_package` with the property named "Assignee".
+        Ok(Some(i18n::interp(
+            i18n::t("api_v3.errors.validation.invalid_user_assigned_to_work_package"),
+            &[("property", i18n::t("attributes.assigned_to"))],
+        )))
     }
 }
 
@@ -3077,13 +3114,28 @@ enum ParentRefusal {
 impl ParentRefusal {
     /// OpenProject's full message (`en.yml` `does_not_exist`, `cannot_be_milestone`,
     /// `cannot_be_in_another_project`, `error_unauthorized`, with the attribute name "Parent").
-    fn message(&self) -> &str {
+    fn message(&self) -> String {
+        const PARENT: &str = "activerecord.attributes.work_package.parent";
         match self {
-            ParentRefusal::Missing => "Parent does not exist.",
-            ParentRefusal::Hidden => "Parent may not be accessed.",
-            ParentRefusal::Milestone => "Parent cannot be a milestone.",
-            ParentRefusal::OtherProject => "Parent cannot be in another project.",
-            ParentRefusal::Store(m) => m,
+            ParentRefusal::Missing => {
+                i18n::full_message(PARENT, "activerecord.errors.messages.does_not_exist", &[])
+            }
+            ParentRefusal::Hidden => i18n::full_message(
+                PARENT,
+                "activerecord.errors.messages.error_unauthorized",
+                &[],
+            ),
+            ParentRefusal::Milestone => i18n::full_message(
+                PARENT,
+                "activerecord.errors.models.work_package.attributes.parent.cannot_be_milestone",
+                &[],
+            ),
+            ParentRefusal::OtherProject => i18n::full_message(
+                PARENT,
+                "activerecord.errors.models.work_package.attributes.parent.cannot_be_in_another_project",
+                &[],
+            ),
+            ParentRefusal::Store(m) => m.clone(),
         }
     }
 }
@@ -3265,7 +3317,8 @@ pub async fn work_package_delete_form(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Delete work package", "this page").into_response();
+        return not_connected_page(i18n::t("work_packages.delete_dialog.title"), "this page")
+            .into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -3275,16 +3328,33 @@ pub async fn work_package_delete_form(
 /// The page answer to a refused delete.
 fn delete_error_page(e: MutationError) -> Response {
     match e {
-        MutationError::Forbidden => forbidden("You are not allowed to delete this work package."),
+        MutationError::Forbidden => {
+            not_authorized("You are not allowed to delete this work package.")
+        }
         other => mutation_error_page(other),
     }
+}
+
+/// The confirmation sentence. English keeps the port's; German names the work package and
+/// asks OpenProject's own delete confirmation (`text_work_packages_destroy_confirmation`).
+fn delete_question(id: i64, subject: &str) -> String {
+    i18n::by_locale(
+        format!("Delete work package #{id} “{subject}”? This cannot be undone."),
+        || {
+            format!(
+                "{} #{id} “{subject}”: {}",
+                i18n::t("label_work_package"),
+                i18n::t("text_work_packages_destroy_confirmation")
+            )
+        },
+    )
 }
 
 /// Core of [`work_package_delete_form`], generic over the store.
 async fn delete_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> Response {
     let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
     if matches!(caller, mutation::Caller::Anonymous { .. }) {
-        return forbidden(SIGN_IN_TO_EDIT);
+        return sign_in_required(SIGN_IN_TO_EDIT);
     }
     let wp = match mutation::authorize_delete(&PageStore(store), &caller, id).await {
         Ok(ticket) => ticket.existing().clone(),
@@ -3297,11 +3367,13 @@ async fn delete_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) ->
     let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
     let body = format!(
         "<main><form method=\"post\" action=\"/work_packages/{id}/delete\" class=\"confirm\">\
-<p>Delete work package #{id} “{subject}”? This cannot be undone.</p>\
+<p>{question}</p>\
 <input type=\"hidden\" name=\"{CSRF_FIELD}\" value=\"{token}\">\
-<button type=\"submit\" class=\"danger\">Delete</button> \
-<a href=\"/work_packages/{id}\">Cancel</a></form></main>",
-        subject = esc(&wp.subject),
+<button type=\"submit\" class=\"danger\">{delete}</button> \
+<a href=\"/work_packages/{id}\">{cancel}</a></form></main>",
+        question = esc(&delete_question(id, &wp.subject)),
+        delete = esc(i18n::t("button_delete")),
+        cancel = esc(i18n::t("button_cancel")),
         token = esc(&token),
     );
     let mut resp = Html(page_shell_at(
@@ -3332,7 +3404,8 @@ pub async fn work_package_delete(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Delete work package", "this action").into_response();
+        return not_connected_page(i18n::t("work_packages.delete_dialog.title"), "this action")
+            .into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -3353,7 +3426,7 @@ async fn delete_core<S: DeleteStore>(
     // with the sign-in message. The JSON API refuses it the same way (`verified_caller`) before
     // reaching the boundary.
     if matches!(caller, mutation::Caller::Anonymous { .. }) {
-        return forbidden(SIGN_IN_TO_EDIT);
+        return sign_in_required(SIGN_IN_TO_EDIT);
     }
     let ticket = match mutation::authorize_delete(store, &caller, id).await {
         Ok(ticket) => ticket,
@@ -3472,7 +3545,11 @@ pub async fn work_package_list(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Work packages", "the work package list").into_response();
+        return not_connected_page(
+            i18n::t("label_work_package_plural"),
+            "the work package list",
+        )
+        .into_response();
     };
     let tables = match wp_list_names(&pool).await {
         Ok(v) => v,
@@ -3542,7 +3619,11 @@ pub async fn project_work_package_list(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Work packages", "the work package list").into_response();
+        return not_connected_page(
+            i18n::t("label_work_package_plural"),
+            "the work package list",
+        )
+        .into_response();
     };
     let project = match lookup(
         ProjectRepository::new(pool.clone()).find_by_id(id).await,
@@ -4462,7 +4543,7 @@ pub async fn project_index(
     Query(query): Query<HashMap<String, String>>,
 ) -> Html<String> {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Projects", "the project list");
+        return not_connected_page(i18n::t("label_project_plural"), "the project list");
     };
 
     let mut projects = ProjectRepository::new(pool)
@@ -4588,7 +4669,7 @@ pub async fn project_detail(
     who: Option<Extension<Who>>,
 ) -> Html<String> {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Project", "this page");
+        return not_connected_page(i18n::t("label_project"), "this page");
     };
 
     let Some(row) = ProjectRepository::new(pool.clone())
@@ -4599,7 +4680,7 @@ pub async fn project_detail(
     else {
         return Html(page_shell_at(
             "/projects",
-            "Project not found",
+            &not_found_title(i18n::t("label_project")),
             &format!("<main><p class=\"empty\">Project #{id} not found.</p></main>"),
         ));
     };
@@ -4805,7 +4886,7 @@ pub async fn project_edit_form(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Edit project", "this page").into_response();
+        return not_connected_page(i18n::t("permission_edit_project"), "this page").into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -4866,9 +4947,9 @@ async fn authorize_project(
     if write_guard::may(&principal, project.active, permission) {
         Ok(())
     } else if matches!(principal, Principal::Anonymous { allowed: false }) {
-        Err(forbidden(SIGN_IN_TO_EDIT))
+        Err(sign_in_required(SIGN_IN_TO_EDIT))
     } else {
-        Err(forbidden("You are not allowed to edit this project."))
+        Err(not_authorized("You are not allowed to edit this project."))
     }
 }
 
@@ -9843,6 +9924,204 @@ mod write_path_tests {
         for f in [&view_only, &blind, &missing, &down] {
             assert!(entries(f).is_empty());
         }
+    }
+
+    // ── UI language: the log time page, its validation lines and the refusals ─────
+
+    /// The Log time page in German: OpenProject's dialog caption, attribute names and
+    /// button words (`caption_log_time_dialog`, `activerecord.attributes.time_entry.*`,
+    /// `button_log_time`, `button_cancel`), and in English the port's old text unchanged.
+    #[tokio::test]
+    async fn the_log_time_page_follows_the_ui_language() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let cx = ctx(Some(&who), &headers, false);
+        let open = || time_log::form_core(&fake, 101, &cx, today());
+        let _g = i18n::use_locale(i18n::Locale::De);
+        let html = body(open().await).await;
+        for text in [
+            "<title>Zeit buchen",
+            "<h1>Zeit buchen – Arbeitspaket #101",
+            "<label>Datum <input",
+            "<label>Stunden <input",
+            "<label>Aktivität <select",
+            "<label>Kommentar <textarea",
+            ">Buchen</button>",
+            ">Abbrechen</a>",
+        ] {
+            assert!(html.contains(text), "{text}: {html}");
+        }
+        for english in ["Log time", "Hours <input", ">Cancel<"] {
+            assert!(!html.contains(english), "{english} in German: {html}");
+        }
+        drop(_g);
+        let _g = i18n::use_locale(i18n::Locale::En);
+        let html = body(open().await).await;
+        for text in [
+            "<h1>Log time on work package #101",
+            "<label>Date <input",
+            "<label>Hours <input",
+            "<label>Activity <select",
+            "<label>Comment <textarea",
+            ">Log time</button>",
+            ">Cancel</a>",
+        ] {
+            assert!(html.contains(text), "{text}: {html}");
+        }
+    }
+
+    /// A refused post lists each message the Rails way, `%{attribute} %{message}`, in the
+    /// attribute names and message texts of `de.yml`.
+    #[tokio::test]
+    async fn german_validation_lines_are_attribute_then_message() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let long = "x".repeat(1_001);
+        let cases: [(&str, (&str, &str), &str); 6] = [
+            (
+                "blank hours",
+                ("time_entry[hours]", ""),
+                "Stunden muss ausgefüllt werden.",
+            ),
+            (
+                "invalid hours",
+                ("time_entry[hours]", "-1"),
+                "Stunden ist ungültig.",
+            ),
+            (
+                "blank date",
+                ("time_entry[spent_on]", ""),
+                "Datum muss ausgefüllt werden.",
+            ),
+            (
+                "late date",
+                ("time_entry[spent_on]", "10000-01-01"),
+                "Datum muss vor oder gleich 9999-12-31 sein.",
+            ),
+            (
+                "foreign activity",
+                ("time_entry[activity_id]", "99"),
+                "Aktivität ist nicht auf einen erlaubten Wert gesetzt.",
+            ),
+            (
+                "long comment",
+                ("time_entry[comments]", long.as_str()),
+                "Kommentar ist zu lang (nicht mehr als 1000 Zeichen).",
+            ),
+        ];
+        for (locale, expect_english) in [(i18n::Locale::De, false), (i18n::Locale::En, true)] {
+            let _g = i18n::use_locale(locale);
+            for (label, (key, value), german) in cases {
+                let form = time_form(&c, "oidc:alice", &[(key, value)]);
+                let resp =
+                    time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
+                assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{label}");
+                let html = body(resp).await;
+                if expect_english {
+                    assert!(!html.contains(german), "{label}: German under en: {html}");
+                } else {
+                    assert!(html.contains(german), "{label}: {html}");
+                    assert!(!html.contains("can't be blank"), "{label}: {html}");
+                }
+            }
+        }
+        assert!(entries(&fake).is_empty());
+    }
+
+    /// The 403 and 500 pages: German is OpenProject's own refusal text; English keeps the
+    /// port's sentence.
+    #[tokio::test]
+    async fn refusal_pages_say_openprojects_words_in_german() {
+        let signed_out = || {
+            let c = cookie();
+            let headers = headers_with_cookie(&c);
+            let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+            async move {
+                body(time_log::form_core(&fake, 101, &ctx(None, &headers, false), today()).await)
+                    .await
+            }
+        };
+        let not_allowed = || async { body(delete_error_page(MutationError::Forbidden)).await };
+        let not_allowed_copy = || async { body(copy_refusal_page(CopyRefusal::Forbidden)).await };
+        let broken = || async { body(internal_error("boom")).await };
+        let _g = i18n::use_locale(i18n::Locale::De);
+        let refusal = "Sie sind nicht berechtigt, auf diese Seite zuzugreifen.";
+        assert!(not_allowed().await.contains(refusal));
+        assert!(not_allowed_copy().await.contains(refusal));
+        let html = signed_out().await;
+        assert!(html.contains(">Anmelden<"), "{html}");
+        assert!(!html.contains("needs a signed-in user"), "{html}");
+        let html = broken().await;
+        assert!(
+            html.contains("Kontaktieren Sie bitte Ihren OpenProject Administrator"),
+            "{html}"
+        );
+        assert!(!html.contains("%{app_title}"), "{html}");
+        assert!(
+            !html.contains("boom"),
+            "the database error is not echoed: {html}"
+        );
+        drop(_g);
+        let _g = i18n::use_locale(i18n::Locale::En);
+        assert!(not_allowed()
+            .await
+            .contains("You are not allowed to delete this work package."));
+        assert!(not_allowed_copy()
+            .await
+            .contains("You are not allowed to duplicate this work package."));
+        assert!(signed_out().await.contains("needs a signed-in user"));
+        assert!(broken()
+            .await
+            .contains("Something went wrong on the server."));
+    }
+
+    /// The parent refusals, the assignee refusal and the delete question: OpenProject's
+    /// own sentences in German, the port's words in English.
+    #[test]
+    fn german_contract_messages_are_openprojects_own() {
+        let refusals = [
+            (
+                ParentRefusal::Missing,
+                "Parent does not exist.",
+                "Übergeordnetes Arbeitspaket existiert nicht.",
+            ),
+            (
+                ParentRefusal::Hidden,
+                "Parent may not be accessed.",
+                "Übergeordnetes Arbeitspaket kann nicht zugegriffen werden.",
+            ),
+            (
+                ParentRefusal::Milestone,
+                "Parent cannot be a milestone.",
+                "Übergeordnetes Arbeitspaket darf kein Meilenstein sein.",
+            ),
+            (
+                ParentRefusal::OtherProject,
+                "Parent cannot be in another project.",
+                "Übergeordnetes Arbeitspaket darf nicht in einem anderen Projekt sein.",
+            ),
+        ];
+        for (refusal, english, german) in refusals {
+            let _g = i18n::use_locale(i18n::Locale::En);
+            assert_eq!(refusal.message(), english);
+            drop(_g);
+            let _g = i18n::use_locale(i18n::Locale::De);
+            assert_eq!(refusal.message(), german);
+        }
+        let _g = i18n::use_locale(i18n::Locale::De);
+        assert_eq!(
+            delete_question(7, "Fix it"),
+            "Arbeitspaket #7 “Fix it”: Sind Sie sicher, dass Sie die ausgewählten \
+             Arbeitspakete löschen möchten?"
+        );
+        drop(_g);
+        let _g = i18n::use_locale(i18n::Locale::En);
+        assert_eq!(
+            delete_question(7, "Fix it"),
+            "Delete work package #7 “Fix it”? This cannot be undone."
+        );
     }
 
     /// A signed-out caller is told to sign in, whatever the work package is: the demo posture

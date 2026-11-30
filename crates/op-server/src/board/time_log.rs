@@ -25,10 +25,11 @@ use op_services::work_packages::mutation;
 
 use super::{
     breadcrumb, esc, forbidden, internal_error, lookup_wp, not_connected_page, page_shell_at,
-    private_no_store, status_page, with_form_cookie, work_package_not_found, WriteCtx,
-    VIEW_WORK_PACKAGES,
+    private_no_store, sign_in_required, status_page, with_form_cookie, work_package_not_found,
+    WriteCtx, VIEW_WORK_PACKAGES,
 };
 use crate::health::AppState;
+use crate::i18n;
 use crate::signin::Who;
 use crate::write_guard::{self, actor_key, PgWpStore, StoreError, WpStore, CSRF_FIELD};
 
@@ -38,13 +39,42 @@ const LOG_TIME: &str = "log_time";
 /// Log time for oneself (`engine.rb:51-56`, contract action `create_own`).
 const LOG_OWN_TIME: &str = "log_own_time";
 
-const DATE_TOO_LATE: &str = "Date must be before or equal to 9999-12-31.";
+/// "Date must be before or equal to 9999-12-31." (`before_or_equal_to` on `spent_on`).
+fn date_too_late() -> String {
+    i18n::full_message(
+        "activerecord.attributes.time_entry.spent_on",
+        "activerecord.errors.messages.before_or_equal_to",
+        &[("date", "9999-12-31")],
+    )
+}
+
+/// "You don't have permissions to log time for this work package."
+/// (`time_entry.base.cannot_log_for_this_work_package`; `de.yml` carries the English text.)
+fn cannot_log_for_this_work_package() -> &'static str {
+    i18n::t(
+        "activerecord.errors.models.time_entry.attributes.base.cannot_log_for_this_work_package",
+    )
+}
+
+/// "<attribute> can't be blank." (`blank`).
+fn blank(attribute_key: &'static str) -> String {
+    i18n::full_message(attribute_key, "activerecord.errors.messages.blank", &[])
+}
+
+/// "<attribute> is invalid." (`invalid`).
+fn invalid(attribute_key: &'static str) -> String {
+    i18n::full_message(attribute_key, "activerecord.errors.messages.invalid", &[])
+}
 
 /// `TimeEntry::COMMENTS_MAX_LENGTH` (`modules/costs/app/models/time_entry.rb:45`).
 const COMMENTS_MAX_LENGTH: usize = 1_000;
 
 const SIGN_IN_TO_LOG_TIME: &str =
     "Logging time needs a signed-in user. Sign in, or ask the administrator to configure sign-in.";
+
+/// The attribute names the messages name (`activerecord.attributes.time_entry.*`).
+const F_SPENT_ON_ATTR: &str = "activerecord.attributes.time_entry.spent_on";
+const F_HOURS_ATTR: &str = "activerecord.attributes.time_entry.hours";
 
 /// The form keys, as OpenProject's form posts them.
 const F_ENTITY_ID: &str = "time_entry[entity_id]";
@@ -166,7 +196,7 @@ pub(super) async fn authorize_log_time<S: WpStore>(
 ) -> Result<(String, op_db::work_packages::WorkPackageRow), Response> {
     let mutation::Caller::Actor { login } = write_guard::caller_of(ctx.who, ctx.allow_anonymous)
     else {
-        return Err(forbidden(SIGN_IN_TO_LOG_TIME));
+        return Err(sign_in_required(SIGN_IN_TO_LOG_TIME));
     };
     let wp = lookup_wp(store.find_wp(id).await)?;
     let active = store
@@ -183,9 +213,7 @@ pub(super) async fn authorize_log_time<S: WpStore>(
     if !(write_guard::may(&principal, active, LOG_TIME)
         || write_guard::may(&principal, active, LOG_OWN_TIME))
     {
-        return Err(forbidden(
-            "You don't have permissions to log time for this work package.",
-        ));
+        return Err(forbidden(cannot_log_for_this_work_package()));
     }
     Ok((login, wp))
 }
@@ -410,33 +438,33 @@ fn validate(
         .unwrap_or("");
     let beyond_9999 = year.len() > 4 && year.bytes().all(|b| b.is_ascii_digit());
     match spent_on {
-        None if beyond_9999 => errors.push(DATE_TOO_LATE.to_string()),
-        None => errors.push("Date can't be blank.".to_string()),
+        None if beyond_9999 => errors.push(date_too_late()),
+        None => errors.push(blank(F_SPENT_ON_ATTR)),
         Some(d) if d > NaiveDate::from_ymd_opt(9999, 12, 31).expect("a valid date") => {
-            errors.push(DATE_TOO_LATE.to_string());
+            errors.push(date_too_late());
         }
         Some(_) => {}
     }
     let hours_text = sub.hours.trim();
     let hours = if hours_text.is_empty() {
-        errors.push("Hours can't be blank.".to_string());
+        errors.push(blank(F_HOURS_ATTR));
         None
     } else {
         match to_hours(hours_text) {
             None if hours_read_as_blank(&sub.hours) => {
-                errors.push("Hours can't be blank.".to_string());
+                errors.push(blank(F_HOURS_ATTR));
                 None
             }
             None => {
-                errors.push("Hours is invalid.".to_string());
+                errors.push(invalid(F_HOURS_ATTR));
                 None
             }
             Some(h) if h < 0.0 => {
-                errors.push("Hours is invalid.".to_string());
+                errors.push(invalid(F_HOURS_ATTR));
                 None
             }
             Some(0.0) => {
-                errors.push("Hours can't be blank.".to_string());
+                errors.push(blank(F_HOURS_ATTR));
                 None
             }
             Some(h) => Some(h),
@@ -444,15 +472,21 @@ fn validate(
     };
     let activity = sub.activity_id.trim().parse::<i64>().ok();
     if activity.is_none_or(|a| !activities.iter().any(|x| x.id == a)) {
-        errors.push("Activity is not set to one of the allowed values.".to_string());
+        errors.push(i18n::full_message(
+            "activerecord.attributes.time_entry.activity",
+            "activerecord.errors.messages.inclusion",
+            &[],
+        ));
     }
     if sub.comments.chars().count() > COMMENTS_MAX_LENGTH {
-        errors.push(format!(
-            "Comment is too long (maximum is {COMMENTS_MAX_LENGTH} characters)."
+        errors.push(i18n::full_message(
+            "activerecord.attributes.time_entry.comments",
+            "activerecord.errors.messages.too_long",
+            &[("count", &COMMENTS_MAX_LENGTH.to_string())],
         ));
     }
     if posted_user.is_some_and(|u| u.trim().parse::<i64>().ok() != Some(caller_id)) {
-        errors.push("You don't have permissions to log time for this work package.".to_string());
+        errors.push(cannot_log_for_this_work_package().to_string());
     }
     match (spent_on, hours, activity) {
         (Some(spent_on), Some(hours), Some(activity_id)) if errors.is_empty() => {
@@ -479,6 +513,30 @@ struct NewEntryFields {
 }
 
 // ── pages ────────────────────────────────────────────────────────────
+
+/// The page heading. English keeps the port's sentence; German is OpenProject's dialog
+/// caption (`caption_log_time_dialog`) and the work package named with its own label.
+fn log_time_heading(wp: &op_db::work_packages::WorkPackageRow) -> String {
+    let id = wp.id;
+    i18n::by_locale(
+        format!("Log time on work package #{id} “{}”", wp.subject),
+        || {
+            format!(
+                "{} – {} #{id} “{}”",
+                i18n::t("caption_log_time_dialog"),
+                i18n::t("label_work_package"),
+                wp.subject
+            )
+        },
+    )
+}
+
+/// The `<title>`: English keeps the port's text, German is the dialog caption.
+fn log_time_title(id: i64) -> String {
+    i18n::by_locale(format!("Log time on work package #{id}"), || {
+        i18n::t("caption_log_time_dialog").to_string()
+    })
+}
 
 /// The form, with the submitted values and the refusals of the last post (none on first open).
 fn render_form(
@@ -518,18 +576,25 @@ fn render_form(
         })
         .collect();
     format!(
-        "<main><h1>Log time on work package #{id} “{subject}”</h1>{errs}\
+        "<main><h1>{heading}</h1>{errs}\
 <form method=\"post\" action=\"/time_entries\" class=\"time-entry-form\">\
 <input type=\"hidden\" name=\"{CSRF_FIELD}\" value=\"{token}\">\
 <input type=\"hidden\" name=\"{F_ENTITY_ID}\" value=\"{id}\">\
 <input type=\"hidden\" name=\"{F_ENTITY_TYPE}\" value=\"WorkPackage\">\
-<p><label>Date <input type=\"date\" name=\"{F_SPENT_ON}\" value=\"{spent_on}\" required></label></p>\
-<p><label>Hours <input type=\"text\" name=\"{F_HOURS}\" value=\"{hours}\" required></label></p>\
-<p><label>Activity <select name=\"{F_ACTIVITY}\"><option value=\"\"></option>{options}</select></label></p>\
-<p><label>Comment <textarea name=\"{F_COMMENTS}\" maxlength=\"{COMMENTS_MAX_LENGTH}\">{comments}</textarea></label></p>\
-<button type=\"submit\" class=\"primary\">Log time</button> \
-<a href=\"/work_packages/{id}\">Cancel</a></form></main>",
-        subject = esc(&wp.subject),
+<p><label>{l_date} <input type=\"date\" name=\"{F_SPENT_ON}\" value=\"{spent_on}\" required></label></p>\
+<p><label>{l_hours} <input type=\"text\" name=\"{F_HOURS}\" value=\"{hours}\" required></label></p>\
+<p><label>{l_activity} <select name=\"{F_ACTIVITY}\"><option value=\"\"></option>{options}</select></label></p>\
+<p><label>{l_comment} <textarea name=\"{F_COMMENTS}\" maxlength=\"{COMMENTS_MAX_LENGTH}\">{comments}</textarea></label></p>\
+<button type=\"submit\" class=\"primary\">{submit}</button> \
+<a href=\"/work_packages/{id}\">{cancel}</a></form></main>",
+        heading = esc(&log_time_heading(wp)),
+        l_date = esc(i18n::t("activerecord.attributes.time_entry.spent_on")),
+        l_hours = esc(i18n::t("activerecord.attributes.time_entry.hours")),
+        l_activity = esc(i18n::t("activerecord.attributes.time_entry.activity")),
+        l_comment = esc(i18n::t("activerecord.attributes.time_entry.comments")),
+        // `button_log_time` is "Log" in `en.yml`; the port's English stays "Log time".
+        submit = esc(i18n::tl("button_log_time", "Log time")),
+        cancel = esc(i18n::t("button_cancel")),
         token = esc(token),
         spent_on = esc(&values.spent_on),
         hours = esc(&values.hours),
@@ -555,7 +620,7 @@ fn form_page(
     let id = wp.id;
     let html = page_shell_at(
         "/",
-        &format!("Log time on work package #{id}"),
+        &log_time_title(id),
         &format!(
             "{}{}",
             breadcrumb(),
@@ -575,7 +640,7 @@ pub async fn time_entry_form(
     who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Log time", "this page").into_response();
+        return not_connected_page(i18n::t("caption_log_time_dialog"), "this page").into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -615,7 +680,8 @@ pub async fn time_entry_create(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
-        return not_connected_page("Log time", "this action").into_response();
+        return not_connected_page(i18n::t("caption_log_time_dialog"), "this action")
+            .into_response();
     };
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
@@ -644,20 +710,22 @@ pub(super) async fn create_core<S: WpStore + TimeStore>(
         write_guard::caller_of(ctx.who, ctx.allow_anonymous),
         mutation::Caller::Actor { .. }
     ) {
-        return forbidden(SIGN_IN_TO_LOG_TIME);
+        return sign_in_required(SIGN_IN_TO_LOG_TIME);
     }
     // `entity` is a work package; a meeting is not ported (`ALLOWED_ENTITY_TYPES`).
     if form
         .get(F_ENTITY_TYPE)
         .is_some_and(|t| !t.trim().is_empty() && t.trim() != "WorkPackage")
     {
-        return entity_refused("Logged for is invalid.");
+        return entity_refused(&invalid("activerecord.attributes.time_entry.entity"));
     }
     let Some(id) = form
         .get(F_ENTITY_ID)
         .and_then(|v| v.trim().parse::<i64>().ok())
     else {
-        return entity_refused("Logged for can't be blank.");
+        return entity_refused(i18n::t(
+            "activerecord.errors.models.time_entry.attributes.entity.blank",
+        ));
     };
     let (login, wp) = match authorize_log_time(store, ctx, id).await {
         Ok(ok) => ok,
