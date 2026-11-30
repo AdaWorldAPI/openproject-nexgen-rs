@@ -2541,8 +2541,20 @@ async fn relate_copy_to_original<S: CreationStore + CopyStore>(
     copy: &op_db::work_packages::WorkPackageRow,
     original_id: i64,
 ) {
+    // The relation request is made against the project as it is now: archiving it refuses the
+    // relation, as it refuses any write (`write_guard::may`'s project-active flag).
+    let project_active = match mutation::MutationStore::project_active(store, copy.project_id).await
+    {
+        Ok(active) => active,
+        Err(e) => {
+            tracing::warn!(copy = copy.id, error = ?e, "copy relation skipped: project state unreadable");
+            return;
+        }
+    };
     let allowed = match store.principal(caller, copy.project_id).await {
-        Ok(principal) => write_guard::may(&principal, true, MANAGE_WORK_PACKAGE_RELATIONS),
+        Ok(principal) => {
+            write_guard::may(&principal, project_active, MANAGE_WORK_PACKAGE_RELATIONS)
+        }
         Err(e) => {
             tracing::warn!(copy = copy.id, error = ?e, "copy relation permission not checked");
             false
@@ -7205,7 +7217,8 @@ mod write_path_tests {
         relations: Mutex<Vec<CreateRelationDto>>,
         /// Whether inserting a relation fails.
         relation_fails: bool,
-        /// Other work packages by id (a parent in another project); any other id finds `wp`.
+        /// Other work packages by id (a parent in another project); an id that is neither one of
+        /// these nor `wp`'s own finds nothing.
         others: HashMap<i64, op_db::work_packages::WorkPackageRow>,
         /// Versions, people and categories a work package of the project may be given.
         assignable_versions: Vec<i64>,
@@ -7257,9 +7270,13 @@ mod write_path_tests {
             &self,
             id: i64,
         ) -> Result<Option<op_db::work_packages::WorkPackageRow>, StoreError> {
-            match self.others.get(&id) {
-                Some(row) => Ok(Some(row.clone())),
-                None => self.wp.clone(),
+            if let Some(row) = self.others.get(&id) {
+                return Ok(Some(row.clone()));
+            }
+            match &self.wp {
+                Ok(Some(row)) if row.id == id => Ok(Some(row.clone())),
+                Ok(_) => Ok(None),
+                Err(e) => Err(e.clone()),
             }
         }
         async fn project_active(&self, _project_id: i64) -> Result<bool, StoreError> {
@@ -9287,7 +9304,10 @@ mod write_path_tests {
         let resp = detail_lookup(&broken, 1).await.unwrap_err();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-        assert_eq!(detail_lookup(&Fake::new(), 1).await.unwrap().id, wp().id);
+        assert_eq!(
+            detail_lookup(&Fake::new(), wp().id).await.unwrap().id,
+            wp().id
+        );
     }
 
     /// An unknown id on the edit, update and delete pages is the same not-found page.
@@ -9375,6 +9395,13 @@ mod write_path_tests {
             ],
         );
         f.wp = Ok(Some(original()));
+        // The original's parent, in the same project.
+        f.others.insert(50, {
+            let mut p = original();
+            p.id = 50;
+            p.parent_id = None;
+            p
+        });
         // What the original's version, responsible person and category are checked against.
         f.assignable_versions = vec![3];
         f.assignable_users = vec![8, 9];
@@ -10027,6 +10054,33 @@ mod write_path_tests {
             assert_eq!(resp.status(), StatusCode::SEE_OTHER);
             assert_eq!(fake.inserts.lock().unwrap().len(), 1);
             assert_eq!(fake.relations.lock().unwrap().len(), expected);
+        }
+    }
+
+    /// The relation is its own request, made against the project as it is when the copy is
+    /// saved: an archived project, or one whose state cannot be read, gets no relation. The
+    /// copy and its redirect are not the helper's to undo, so the helper is tested directly (the
+    /// fake's project state cannot change between the create and the relation step).
+    #[tokio::test]
+    async fn the_relation_is_refused_in_an_archived_project_and_when_the_state_is_unreadable() {
+        let caller = Caller::Actor {
+            login: "alice".into(),
+        };
+        let mut copy = original();
+        copy.id = 500;
+        let mut active = carrier();
+        active.active = Ok(true);
+        let mut archived = carrier();
+        archived.active = Ok(false);
+        let mut unreadable = carrier();
+        unreadable.active = Err(StoreError("boom".into()));
+        for (label, fake, expected) in [
+            ("active", &active, 1),
+            ("archived", &archived, 0),
+            ("unreadable", &unreadable, 0),
+        ] {
+            relate_copy_to_original(&PageStore(fake), &caller, &copy, 101).await;
+            assert_eq!(fake.relations.lock().unwrap().len(), expected, "{label}");
         }
     }
 
