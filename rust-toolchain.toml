@@ -1,9 +1,10 @@
 [toolchain]
-# AdaWorldAPI ecosystem-wide pin: rust 1.98.1, the same channel as
-# `AdaWorldAPI/ndarray`, `lance-graph` and `OGAR`. The argon2 fork's
-# `ndarray-simd` feature pulls ndarray master, whose floor is 1.98.
-#
-# (An earlier note here said a patch number such as `1.95.1` is not a valid
-# channel. It is: rustup accepts `1.98.1`, and the sibling repos pin it.)
-channel = "1.99.0"
+# The pinned version is the `channel` line; it is not restated in prose.
+# Bump log (newest last):
+#   1.98.1   workspace-wide sweep (ndarray, lance-graph, OGAR).
+#   1.99.0   (recorded retroactively from the `channel` line)
+#   1.100.1  2026-11-30: OGAR declares rust-version 1.100.1, so ogar-vocab
+#            and ogar-from-ruff refuse an older rustc. Became possible once
+#            sqlx moved to 0.8 (0.7 does not build on 1.100).
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]

@@ -4,9 +4,10 @@
 # =============================================================================
 # Stage 1: Build
 # =============================================================================
-# Toolchain MUST match rust-toolchain.toml (1.99.0);
+# Toolchain MUST match rust-toolchain.toml's channel (Docker Hub publishes
+# `1.100`, not `1.100.1`; rustup installs the exact channel from the file);
 # an older base (this was pinned at 1.85) fails the build outright.
-FROM rust:1.99.0-slim-bookworm AS builder
+FROM rust:1.100-slim-bookworm AS builder
 
 # Install build dependencies. `git` lets cargo fetch the AdaWorldAPI git
 # dependencies (OGAR, a2ui-rs, lance-graph, ndarray, ...) with the system git
