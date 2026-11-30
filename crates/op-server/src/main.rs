@@ -387,6 +387,10 @@ fn build_router_with(
             "/work_packages/:id/edit",
             get(board::work_package_edit_form).post(board::work_package_update),
         )
+        .route(
+            "/work_packages/:id/time_entries/dialog",
+            get(board::time_log::time_entry_form),
+        )
         .route("/work_packages/:id/watch", post(board::work_package_watch))
         .route(
             "/work_packages/:id/unwatch",
@@ -410,7 +414,10 @@ fn build_router_with(
         .route("/journals/:id", get(board::desk_views::journals_detail))
         .route("/relations", get(board::desk_views::relations_list))
         .route("/relations/:id", get(board::desk_views::relations_detail))
-        .route("/time_entries", get(board::desk_views::time_entries_list))
+        .route(
+            "/time_entries",
+            get(board::desk_views::time_entries_list).post(board::time_log::time_entry_create),
+        )
         .route(
             "/time_entries/:id",
             get(board::desk_views::time_entries_detail),
@@ -725,6 +732,35 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    /// Both routes of "Log time" are mounted: the form where OpenProject has its dialog
+    /// (`modules/costs/config/routes.rb:70-73`) and the post at `/time_entries`
+    /// (`:37`). With no database they answer the not-connected page, which a missing route
+    /// (404 / 405) would not.
+    #[tokio::test]
+    async fn the_log_time_routes_are_mounted() {
+        let (status, body) = get("/work_packages/101/time_entries/dialog").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Database not connected"), "{body}");
+        let response = test_app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/time_entries")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("time_entry%5Bentity_id%5D=101"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Database not connected"));
+        // The list that shares the path still answers its GET.
+        assert_eq!(get("/time_entries").await.0, StatusCode::OK);
     }
 
     #[tokio::test]

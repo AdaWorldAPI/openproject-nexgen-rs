@@ -41,6 +41,7 @@ use crate::health::AppState;
 use crate::i18n;
 
 pub mod desk_views;
+pub mod time_log;
 pub mod wp_tabs;
 use crate::layout;
 use crate::nav;
@@ -751,6 +752,9 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
     // exactly when that form would open: a signed-in caller who may add work packages there.
     // It is not offered on a milestone (the representer: `next if represented.milestone?`) nor
     // where the form would refuse the parent (a caller who may not view it).
+    // "Log time" opens the form that `time_log::form_core` serves, so it is offered exactly when
+    // that form would open (and the post accept): the same `authorize_log_time`.
+    let may_log_time = time_log::authorize_log_time(store, ctx, id).await.is_ok();
     let may_add_child = match store.find_wp(id).await {
         Ok(Some(wp)) => match store.type_is_milestone(wp.type_id).await {
             Ok(false) => {
@@ -773,6 +777,7 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
     let copy_href = format!("/work_packages/{id}/copy");
     let delete_href = format!("/work_packages/{id}/delete");
     let child_href = format!("/work_packages/new?parent_id={id}");
+    let log_time_href = format!("/work_packages/{id}/time_entries/dialog");
     let (watch_form, fresh_cookie) = match watch_form(store, ctx, id).await {
         Some((form, fresh)) => (form, fresh),
         None => (String::new(), None),
@@ -795,6 +800,11 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
                     "duplicate-link",
                 )),
                 may_add_child.then_some((child_label.as_str(), child_href.as_str(), "new-link")),
+                may_log_time.then_some((
+                    i18n::t("button_add_time_entry"),
+                    log_time_href.as_str(),
+                    "log-time-link",
+                )),
                 may_delete.then_some((
                     i18n::t("button_delete"),
                     delete_href.as_str(),
@@ -7445,7 +7455,7 @@ mod tests {
 mod write_path_tests {
     use super::*;
     use crate::write_guard::EDIT_WORK_PACKAGES;
-    use chrono::Utc;
+    use chrono::{NaiveDate, Utc};
     use http_body_util::BodyExt;
     use op_services::work_packages::mutation::Caller;
     use std::collections::HashSet;
@@ -7510,6 +7520,11 @@ mod write_path_tests {
         watchers: Mutex<HashSet<(String, i64)>>,
         /// Whether every type is a milestone type.
         milestone: bool,
+        /// The active activities of the project.
+        activities: Result<Vec<time_log::Activity>, StoreError>,
+        /// Every time entry the pages asked the store to write.
+        entries: Mutex<Vec<time_log::NewEntry>>,
+        entry_insert_fails: bool,
     }
 
     impl Fake {
@@ -7533,6 +7548,18 @@ mod write_path_tests {
                 lists_fail: Vec::new(),
                 watchers: Mutex::new(HashSet::new()),
                 milestone: false,
+                activities: Ok(vec![
+                    time_log::Activity {
+                        id: 7,
+                        name: "Development".into(),
+                    },
+                    time_log::Activity {
+                        id: 8,
+                        name: "Support".into(),
+                    },
+                ]),
+                entries: Mutex::new(Vec::new()),
+                entry_insert_fails: false,
             }
         }
         fn member_of(mut self, project: i64, perms: &[&str]) -> Self {
@@ -7653,6 +7680,25 @@ mod write_path_tests {
             }
             self.updates.lock().unwrap().push((id, dto));
             Ok(wp())
+        }
+    }
+
+    impl time_log::TimeStore for Fake {
+        async fn user_id(&self, _login: &str) -> Result<Option<i64>, StoreError> {
+            Ok(Some(42))
+        }
+        async fn active_activities(
+            &self,
+            _project_id: i64,
+        ) -> Result<Vec<time_log::Activity>, StoreError> {
+            self.activities.clone()
+        }
+        async fn insert_entry(&self, entry: time_log::NewEntry) -> Result<(), StoreError> {
+            if self.entry_insert_fails {
+                return Err(StoreError("db down".into()));
+            }
+            self.entries.lock().unwrap().push(entry);
+            Ok(())
         }
     }
 
@@ -9636,6 +9682,568 @@ mod write_path_tests {
         assert_eq!(wp_short_target("a b"), "/work_packages/a%20b");
         // A non-alphanumeric "format" is dropped, as the Rails block drops it.
         assert_eq!(wp_short_target("12.x-y"), "/work_packages/12");
+    }
+
+    // ── row 37: Log time ─────────────────────────────────────────────
+
+    const LOG_OWN: &str = "log_own_time";
+    const LOG_ALL: &str = "log_time";
+    const TODAY: &str = "2026-11-30";
+
+    fn today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 30).unwrap()
+    }
+
+    /// A valid post for work package 101 by `actor`, with `extra` replacing or adding keys.
+    fn time_form(cookie: &str, actor: &str, extra: &[(&str, &str)]) -> HashMap<String, String> {
+        let mut f = HashMap::from([
+            (
+                CSRF_FIELD.to_string(),
+                write_guard::token_for(SECRET, cookie, actor),
+            ),
+            ("time_entry[entity_id]".to_string(), "101".to_string()),
+            (
+                "time_entry[entity_type]".to_string(),
+                "WorkPackage".to_string(),
+            ),
+            ("time_entry[spent_on]".to_string(), "2026-11-27".to_string()),
+            ("time_entry[hours]".to_string(), "1.5".to_string()),
+            ("time_entry[activity_id]".to_string(), "7".to_string()),
+            (
+                "time_entry[comments]".to_string(),
+                "Reviewed the patch".to_string(),
+            ),
+        ]);
+        for (k, v) in extra {
+            f.insert((*k).to_string(), (*v).to_string());
+        }
+        f
+    }
+
+    fn with_perms(perms: &[&str]) -> Fake {
+        Fake::new().member_of(PROJECT, perms)
+    }
+
+    fn entries(fake: &Fake) -> Vec<time_log::NewEntry> {
+        fake.entries.lock().unwrap().clone()
+    }
+
+    /// The toolbar link, the form and the post are one decision: across every kind of caller
+    /// the link is shown exactly when the form opens and a valid post is accepted.
+    #[tokio::test]
+    async fn the_log_time_link_the_form_and_the_post_agree_for_every_caller() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let own = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let all = with_perms(&[VIEW_WORK_PACKAGES, LOG_ALL]);
+        let view_only = with_perms(&[VIEW_WORK_PACKAGES]);
+        let log_without_view = with_perms(&[LOG_OWN, LOG_ALL]);
+        let elsewhere = Fake::new().member_of(OTHER_PROJECT, &[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let mut admin = Fake::new();
+        admin.admin = true;
+        let mut archived = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        archived.active = Ok(false);
+        let mut broken = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        broken.principal_fails = true;
+        let cases: [(&str, &Fake, Option<&Who>, bool, bool); 10] = [
+            ("log_own_time", &own, Some(&who), false, true),
+            ("log_time", &all, Some(&who), false, true),
+            ("admin", &admin, Some(&who), false, true),
+            ("view only", &view_only, Some(&who), false, false),
+            (
+                "log without view",
+                &log_without_view,
+                Some(&who),
+                false,
+                false,
+            ),
+            ("member elsewhere", &elsewhere, Some(&who), false, false),
+            ("signed out", &own, None, false, false),
+            ("demo anonymous", &own, None, true, false),
+            ("archived project", &archived, Some(&who), false, false),
+            ("store fault", &broken, Some(&who), false, false),
+        ];
+        let (mut shown_any, mut hidden_any) = (false, false);
+        for (label, fake, who, anon, expect) in cases {
+            let cx = ctx(who, &headers, anon);
+            let bar = wp_detail_toolbar(fake, &cx, 101).await.html;
+            let shown = bar.contains("class=\"log-time-link\"");
+            assert_eq!(shown, expect, "{label}: {bar}");
+            if shown {
+                assert!(
+                    bar.contains("href=\"/work_packages/101/time_entries/dialog\" class=\"log-time-link\">Log time</a>"),
+                    "{label}: {bar}"
+                );
+            }
+            let opens =
+                time_log::form_core(fake, 101, &cx, today()).await.status() == StatusCode::OK;
+            assert_eq!(shown, opens, "{label}: link and form disagree");
+            let form = time_form(&c, &actor_key(who), &[]);
+            let before = entries(fake).len();
+            let accepted =
+                time_log::create_core(fake, &cx, &form).await.status() == StatusCode::SEE_OTHER;
+            assert_eq!(shown, accepted, "{label}: link and post disagree");
+            assert_eq!(
+                entries(fake).len() - before,
+                usize::from(accepted),
+                "{label}: one entry per accepted post, none otherwise"
+            );
+            shown_any |= shown;
+            hidden_any |= !shown;
+        }
+        assert!(
+            shown_any && hidden_any,
+            "both outcomes, or this proves nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_refusals_name_what_was_refused() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let cx = ctx(Some(&who), &headers, false);
+        async fn post_status(fake: &Fake, who: &Who, headers: &HeaderMap, c: &str) -> StatusCode {
+            let form = time_form(c, "oidc:alice", &[]);
+            time_log::create_core(fake, &ctx(Some(who), headers, false), &form)
+                .await
+                .status()
+        }
+        // View only: the work package is visible, so 403, not 404.
+        let view_only = with_perms(&[VIEW_WORK_PACKAGES]);
+        assert_eq!(
+            post_status(&view_only, &who, &headers, &c).await,
+            StatusCode::FORBIDDEN
+        );
+        // No view: the work package does not exist for this caller.
+        let blind = with_perms(&[LOG_OWN]);
+        assert_eq!(
+            post_status(&blind, &who, &headers, &c).await,
+            StatusCode::NOT_FOUND
+        );
+        // An unknown work package reads the same.
+        let mut missing = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        missing.wp = Ok(None);
+        assert_eq!(
+            post_status(&missing, &who, &headers, &c).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            time_log::form_core(&missing, 101, &cx, today())
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        // A store fault is 500, never "not found".
+        let mut down = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        down.wp = Err(StoreError("boom".into()));
+        assert_eq!(
+            post_status(&down, &who, &headers, &c).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        for f in [&view_only, &blind, &missing, &down] {
+            assert!(entries(f).is_empty());
+        }
+    }
+
+    /// A signed-out caller is told to sign in, whatever the work package is: the demo posture
+    /// does not let the anonymous caller write, and nothing is learned about the record.
+    #[tokio::test]
+    async fn signed_out_callers_are_told_to_sign_in_not_that_the_page_is_missing() {
+        let c = cookie();
+        let headers = headers_with_cookie(&c);
+        let present = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let mut missing = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        missing.wp = Ok(None);
+        for (label, fake) in [("present", &present), ("missing", &missing)] {
+            for anon in [false, true] {
+                let cx = ctx(None, &headers, anon);
+                let resp = time_log::form_core(fake, 101, &cx, today()).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label} {anon}");
+                assert!(body(resp).await.contains("needs a signed-in user"));
+                let form = time_form(&c, &actor_key(None), &[]);
+                let resp = time_log::create_core(fake, &cx, &form).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label} {anon}");
+                assert!(body(resp).await.contains("needs a signed-in user"));
+                // Not even a malformed post is answered before the sign-in check.
+                let form = time_form(&c, &actor_key(None), &[("time_entry[entity_id]", "")]);
+                let resp = time_log::create_core(fake, &cx, &form).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label} {anon}");
+                assert!(entries(fake).is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_form_opens_on_today_with_the_active_activities_and_a_token() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let resp =
+            time_log::form_core(&fake, 101, &ctx(Some(&who), &headers, false), today()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers().get(header::SET_COOKIE).is_none(),
+            "cookie already held"
+        );
+        let html = body(resp).await;
+        assert!(
+            html.contains("method=\"post\" action=\"/time_entries\""),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!("name=\"time_entry[spent_on]\" value=\"{TODAY}\"")),
+            "{html}"
+        );
+        assert!(html.contains("name=\"time_entry[hours]\""), "{html}");
+        assert!(
+            html.contains("<option value=\"7\">Development</option>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<option value=\"8\">Support</option>"),
+            "{html}"
+        );
+        assert!(html.contains("name=\"time_entry[comments]\""), "{html}");
+        assert!(
+            html.contains("name=\"time_entry[entity_id]\" value=\"101\""),
+            "{html}"
+        );
+        let token = write_guard::token_for(SECRET, &c, "oidc:alice");
+        assert!(
+            html.contains(&format!("name=\"{CSRF_FIELD}\" value=\"{token}\"")),
+            "{html}"
+        );
+        // No cookie yet: the page mints one and the token is bound to it.
+        let none = HeaderMap::new();
+        let resp = time_log::form_core(&fake, 101, &ctx(Some(&who), &none, false), today()).await;
+        let set = resp.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let minted = set
+            .strip_prefix(&format!("{}=", write_guard::CSRF_COOKIE))
+            .and_then(|r| r.split(';').next())
+            .unwrap()
+            .to_owned();
+        let html = body(resp).await;
+        assert!(html.contains(&write_guard::token_for(SECRET, &minted, "oidc:alice")));
+        // An activity list that cannot be read is a server fault, not an empty select.
+        let mut broken = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        broken.activities = Err(StoreError("boom".into()));
+        let resp =
+            time_log::form_core(&broken, 101, &ctx(Some(&who), &headers, false), today()).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn a_valid_post_stores_exactly_one_entry_and_returns_to_the_work_package() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        // A posted `project_id` is ignored: the entry belongs to the work package's project.
+        let form = time_form(
+            &c,
+            "oidc:alice",
+            &[
+                ("time_entry[hours]", "1:30"),
+                ("time_entry[project_id]", &OTHER_PROJECT.to_string()),
+            ],
+        );
+        let resp = time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(resp.headers()[header::LOCATION], "/work_packages/101");
+        assert_eq!(
+            entries(&fake),
+            vec![time_log::NewEntry {
+                project_id: PROJECT,
+                user_id: 42,
+                work_package_id: 101,
+                hours: 1.5,
+                comments: Some("Reviewed the patch".into()),
+                activity_id: 7,
+                spent_on: NaiveDate::from_ymd_opt(2026, 11, 27).unwrap(),
+            }]
+        );
+        // A blank comment is stored as `""` (Rails keeps the empty string), a missing one as
+        // NULL; the caller's own id posted back is accepted.
+        let form = time_form(
+            &c,
+            "oidc:alice",
+            &[("time_entry[comments]", ""), ("time_entry[user_id]", "42")],
+        );
+        let resp = time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(entries(&fake)[1].comments, Some(String::new()));
+        let mut form = time_form(&c, "oidc:alice", &[]);
+        form.remove("time_entry[comments]");
+        let resp = time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(entries(&fake)[2].comments, None);
+    }
+
+    #[tokio::test]
+    async fn every_validation_refusal_shows_the_form_again_and_stores_nothing() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let long = "x".repeat(1_001);
+        let edge = "x".repeat(1_000);
+        let cases: [(&str, (&str, &str), &str); 17] = [
+            (
+                "blank date",
+                ("time_entry[spent_on]", ""),
+                "Date can't be blank.",
+            ),
+            (
+                "not a date",
+                ("time_entry[spent_on]", "2026-13-40"),
+                "Date can't be blank.",
+            ),
+            (
+                "date past 9999, signed",
+                ("time_entry[spent_on]", "+10000-01-01"),
+                "Date must be before or equal to 9999-12-31.",
+            ),
+            (
+                "date past 9999, as a browser posts it",
+                ("time_entry[spent_on]", "10000-01-01"),
+                "Date must be before or equal to 9999-12-31.",
+            ),
+            (
+                "blank hours",
+                ("time_entry[hours]", " "),
+                "Hours can't be blank.",
+            ),
+            (
+                "zero hours",
+                ("time_entry[hours]", "0"),
+                "Hours can't be blank.",
+            ),
+            (
+                "zero as h:mm",
+                ("time_entry[hours]", "0:00"),
+                "Hours can't be blank.",
+            ),
+            (
+                "negative hours",
+                ("time_entry[hours]", "-1"),
+                "Hours is invalid.",
+            ),
+            // The Float type reads `lots` as `0.0`, the service turns zero into nil.
+            (
+                "hours not a number",
+                ("time_entry[hours]", "lots"),
+                "Hours can't be blank.",
+            ),
+            (
+                "hours a bare unit",
+                ("time_entry[hours]", "h"),
+                "Hours can't be blank.",
+            ),
+            (
+                "hours negative text",
+                ("time_entry[hours]", "-abc"),
+                "Hours can't be blank.",
+            ),
+            // A non-zero `to_f` prefix keeps its value; the numericality check says invalid.
+            (
+                "hours with a float prefix",
+                ("time_entry[hours]", "1.e5"),
+                "Hours is invalid.",
+            ),
+            (
+                "hours out of float range",
+                ("time_entry[hours]", "1e400"),
+                "Hours is invalid.",
+            ),
+            (
+                "blank activity",
+                ("time_entry[activity_id]", ""),
+                "Activity is not set to one of the allowed values.",
+            ),
+            (
+                "inactive or foreign activity",
+                ("time_entry[activity_id]", "99"),
+                "Activity is not set to one of the allowed values.",
+            ),
+            (
+                "comment too long",
+                ("time_entry[comments]", long.as_str()),
+                "Comment is too long (maximum is 1000 characters).",
+            ),
+            (
+                "someone else's time",
+                ("time_entry[user_id]", "5"),
+                "You don't have permissions to log time for this work package.",
+            ),
+        ];
+        for (label, (key, value), message) in cases {
+            let form = time_form(&c, "oidc:alice", &[(key, value)]);
+            let resp = time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{label}");
+            let html = body(resp).await;
+            assert!(html.contains(message), "{label}: {html}");
+            assert!(html.contains("Nothing was saved."), "{label}");
+            assert!(
+                html.contains("action=\"/time_entries\""),
+                "{label}: the form again"
+            );
+            assert!(entries(&fake).is_empty(), "{label}: stored");
+        }
+        // The boundary, so the table above is not refusing everything.
+        let form = time_form(&c, "oidc:alice", &[("time_entry[comments]", edge.as_str())]);
+        let resp = time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(entries(&fake).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_post_keeps_what_was_typed_and_escapes_it() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let form = time_form(
+            &c,
+            "oidc:alice",
+            &[
+                ("time_entry[hours]", "0"),
+                ("time_entry[comments]", "<script>alert(1)</script>"),
+                ("time_entry[activity_id]", "8"),
+            ],
+        );
+        let resp = time_log::create_core(&fake, &ctx(Some(&who), &headers, false), &form).await;
+        let html = body(resp).await;
+        assert!(!html.contains("<script>alert(1)"), "{html}");
+        assert!(
+            html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<option value=\"8\" selected>Support</option>"),
+            "{html}"
+        );
+        assert!(html.contains("value=\"2026-11-27\""), "{html}");
+        assert!(entries(&fake).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_post_that_names_no_loggable_work_package_stores_nothing() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let cx = ctx(Some(&who), &headers, false);
+        for (label, extra) in [
+            ("no entity", vec![("time_entry[entity_id]", "")]),
+            (
+                "entity not a number",
+                vec![("time_entry[entity_id]", "abc")],
+            ),
+            ("a meeting", vec![("time_entry[entity_type]", "Meeting")]),
+        ] {
+            let form = time_form(&c, "oidc:alice", &extra);
+            let resp = time_log::create_core(&fake, &cx, &form).await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{label}");
+        }
+        assert!(entries(&fake).is_empty());
+        // A broken write is a server fault and leaves nothing behind.
+        let mut down = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        down.entry_insert_fails = true;
+        let resp = time_log::create_core(&down, &cx, &time_form(&c, "oidc:alice", &[])).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(entries(&down).is_empty());
+        // An activity list that cannot be read cannot validate: server fault, nothing stored.
+        let mut blind = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        blind.activities = Err(StoreError("boom".into()));
+        let resp = time_log::create_core(&blind, &cx, &time_form(&c, "oidc:alice", &[])).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(entries(&blind).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_post_without_a_valid_token_stores_nothing() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let fake = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let cx = ctx(Some(&who), &headers, false);
+        let mut no_token = time_form(&c, "oidc:alice", &[]);
+        no_token.remove(CSRF_FIELD);
+        let wrong_actor = time_form(&c, "oidc:mallory", &[]);
+        let wrong_cookie = time_form(&cookie(), "oidc:alice", &[]);
+        for (label, form) in [
+            ("no token", no_token),
+            ("another actor's token", wrong_actor),
+            ("another browser's token", wrong_cookie),
+        ] {
+            let resp = time_log::create_core(&fake, &cx, &form).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label}");
+        }
+        // The browser holds no cookie at all.
+        let none = HeaderMap::new();
+        let resp = time_log::create_core(
+            &fake,
+            &ctx(Some(&who), &none, false),
+            &time_form(&c, "oidc:alice", &[]),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(entries(&fake).is_empty());
+        // Authorization comes first: a caller who may not log time learns that, not "bad token".
+        let view_only = with_perms(&[VIEW_WORK_PACKAGES]);
+        let mut bad = time_form(&c, "oidc:alice", &[]);
+        bad.remove(CSRF_FIELD);
+        let resp = time_log::create_core(&view_only, &cx, &bad).await;
+        assert!(body(resp).await.contains("permissions to log time"));
+    }
+
+    #[test]
+    fn hours_read_as_openproject_reads_them() {
+        use time_log::to_hours as h;
+        for (text, want) in [
+            ("2", Some(2.0)),
+            ("2.5", Some(2.5)),
+            ("2,5", Some(2.5)),
+            ("2h", Some(2.0)),
+            ("2:30", Some(2.5)),
+            ("2h30", Some(2.5)),
+            ("2h 30m", Some(2.5)),
+            ("2 hours 15 min", Some(2.25)),
+            ("30m", Some(0.5)),
+            ("90min", Some(1.5)),
+            (" 1.25 ", Some(1.25)),
+            ("-1", Some(-1.0)),
+            ("0", Some(0.0)),
+            ("", None),
+            ("abc", None),
+            ("inf", None),
+            ("1.", None),
+            ("2x", None),
+            // `Kernel.Float` reads `.5` and `1_000`, but not `1.e5`, `1e`, `1__0`; a float Ruby
+            // reads as infinite is refused.
+            (".5", Some(0.5)),
+            ("-.5", Some(-0.5)),
+            ("1e2", Some(100.0)),
+            ("1_000", Some(1000.0)),
+            ("1_0,5", Some(10.5)),
+            ("1.e5", None),
+            ("1e", None),
+            ("1__0", None),
+            ("_1", None),
+            ("1e400", None),
+        ] {
+            assert_eq!(h(text), want, "{text:?}");
+        }
+        // A long digit string overflows in every branch, not only the float fallback.
+        let long = "9".repeat(400);
+        for text in [
+            long.clone(),
+            format!("{long}.5"),
+            format!("{long}h"),
+            format!("{long}:30"),
+            format!("{long}h 30m"),
+            format!("{long}min"),
+        ] {
+            assert_eq!(h(&text), None, "{} digits: {}", long.len(), &text[400..]);
+        }
     }
 
     // ── duplicate ────────────────────────────────────────────────────

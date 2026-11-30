@@ -229,6 +229,10 @@
       "en": "Board",
       "de": "Board"
     },
+    "button_add_time_entry": {
+      "en": "Log time",
+      "de": "Zeit buchen"
+    },
     "button_cancel": {
       "en": "Cancel",
       "de": "Abbrechen"
