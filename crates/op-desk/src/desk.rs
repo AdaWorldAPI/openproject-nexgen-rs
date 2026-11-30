@@ -44,6 +44,8 @@ pub enum DeskError {
     /// A write returned with transactions still open (a `?` between `begin`
     /// and `release`, say). Their writes were undone; how many were open.
     OpenTransaction(u32),
+    /// A record or snapshot could not be applied; nothing of it was kept.
+    Replay(String),
 }
 
 impl std::fmt::Display for DeskError {
@@ -58,6 +60,7 @@ impl std::fmt::Display for DeskError {
                     "a write left {n} transaction(s) open; their writes were undone"
                 )
             }
+            DeskError::Replay(e) => write!(f, "replay: {e}"),
         }
     }
 }
@@ -327,6 +330,209 @@ impl Desk {
         self.clock_ms = ms;
     }
 
+    /// The desk as a document [`Desk::from_snapshot`] reads: every row of every
+    /// slice table and the id each table's next insert receives (in the shape of
+    /// [`crate::snapshot::snapshot`]), the seed time, and under `desk` the last
+    /// sequence number and the clock. Equal desks serialise to equal bytes.
+    #[must_use]
+    pub fn snapshot(&self) -> J {
+        let tables: Vec<&'static TableSpec> = MODELS.iter().map(|m| m.table).collect();
+        let mut doc = crate::snapshot::snapshot(&self.store, &tables);
+        doc["seed_time"] = json!(self.seed_time);
+        doc["desk"] = json!({"seq": self.seq, "clock_ms": self.clock_ms});
+        doc
+    }
+
+    /// A desk holding exactly what a [`Desk::snapshot`] recorded, its sequence
+    /// number and clock included. Every slice table must be present.
+    pub fn from_snapshot(doc: &J) -> Result<Desk, DeskError> {
+        let tables: Vec<&'static TableSpec> = MODELS.iter().map(|m| m.table).collect();
+        let state = doc
+            .get("desk")
+            .and_then(J::as_object)
+            .ok_or_else(|| DeskError::Seed("snapshot has no desk object".into()))?;
+        let seq = state
+            .get("seq")
+            .and_then(J::as_i64)
+            .filter(|s| *s >= 0)
+            .ok_or_else(|| DeskError::Seed("snapshot desk.seq is not a count".into()))?;
+        let seed_time = doc.get("seed_time").and_then(J::as_i64).unwrap_or_default();
+        let clock_ms = match state.get("clock_ms") {
+            None => seed_time,
+            Some(v) => v.as_i64().ok_or_else(|| {
+                DeskError::Seed("snapshot desk.clock_ms is not an integer".into())
+            })?,
+        };
+        let mut store = crate::snapshot::from_snapshot(doc, &tables)
+            .map_err(|e| DeskError::Seed(e.to_string()))?;
+        store.journal_commits(true);
+        let mut desk = Desk {
+            store,
+            catalog: quack_shadow::Catalog::new(),
+            unfed: Vec::new(),
+            seed_time,
+            clock_ms,
+            seq,
+            records: Vec::new(),
+            keep: false,
+        };
+        desk.catalog = desk.read_side_from_store()?;
+        Ok(desk)
+    }
+
+    /// A catalog holding every row the store holds, every slice table present.
+    fn read_side_from_store(&self) -> Result<quack_shadow::Catalog, DeskError> {
+        let commit = Commit {
+            tables: MODELS
+                .iter()
+                .map(|m| TableChange {
+                    spec: m.table,
+                    upserts: self
+                        .store
+                        .where_eq(m.table, &[])
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|r| r.values().to_vec())
+                        .collect(),
+                    deletes: Vec::new(),
+                })
+                .collect(),
+        };
+        let feed =
+            polyfill_feed::feed_json(&commit).map_err(|e| DeskError::Feed(format!("{e:?}")))?;
+        let mut catalog = quack_shadow::Catalog::new();
+        catalog
+            .apply_feed(&feed)
+            .map_err(|e| DeskError::Feed(e.to_string()))?;
+        Ok(catalog)
+    }
+
+    /// Applies records made by [`Desk::take_records`] to the store and the
+    /// catalog, running no callback and no validation. A record at or below the
+    /// desk's sequence number is skipped; one that is not the next is refused,
+    /// with every record after it. A refused record leaves the store and the
+    /// catalog as they were. Returns how many records were applied.
+    pub fn replay(&mut self, records: &[J]) -> Result<usize, DeskError> {
+        self.feed()?;
+        let mut applied = 0;
+        for record in records {
+            let seq = record["seq"]
+                .as_i64()
+                .ok_or_else(|| DeskError::Replay("record has no integer seq".into()))?;
+            if seq <= self.seq {
+                continue;
+            }
+            if self.seq.checked_add(1) != Some(seq) {
+                return Err(DeskError::Replay(format!(
+                    "gap: record {seq} follows {}",
+                    self.seq
+                )));
+            }
+            self.apply(record)?;
+            self.seq = seq;
+            applied += 1;
+        }
+        Ok(applied)
+    }
+
+    fn apply(&mut self, record: &J) -> Result<(), DeskError> {
+        let now = match record.get("now") {
+            None => None,
+            Some(v) => Some(
+                v.as_i64()
+                    .ok_or_else(|| DeskError::Replay("record now is not an integer".into()))?,
+            ),
+        };
+        let tables = record["feed"]["tables"]
+            .as_object()
+            .ok_or_else(|| DeskError::Replay("record has no feed.tables object".into()))?;
+        let mut writes = Vec::new();
+        for (name, entry) in tables {
+            let spec = table(name)
+                .ok_or_else(|| DeskError::Replay(format!("table {name} is not in the slice")))?;
+            let mut at = Vec::new();
+            for column in list_under(entry, "columns", name)? {
+                let column = column["name"]
+                    .as_str()
+                    .ok_or_else(|| DeskError::Replay(format!("a column of {name} has no name")))?;
+                at.push(
+                    spec.index_of(column).ok_or_else(|| {
+                        DeskError::Replay(format!("{name}.{column} has no column"))
+                    })?,
+                );
+            }
+            let mut upserts = Vec::new();
+            for row in list_under(entry, "upsert", name)? {
+                let cells = row
+                    .as_array()
+                    .filter(|c| c.len() == at.len())
+                    .ok_or_else(|| {
+                        DeskError::Replay(format!("a row of {name} does not fit its columns"))
+                    })?;
+                let mut pairs = Vec::with_capacity(cells.len());
+                for (cell, &i) in cells.iter().zip(&at) {
+                    let column = &spec.columns[i];
+                    pairs.push((column.name, feed_cell(cell, column.ty)?));
+                }
+                upserts.push(pairs);
+            }
+            let mut deletes = Vec::new();
+            for id in list_under(entry, "delete", name)? {
+                deletes.push(id.as_i64().ok_or_else(|| {
+                    DeskError::Replay(format!("a deleted id of {name} is not an integer"))
+                })?);
+            }
+            writes.push((spec, upserts, deletes));
+        }
+        // Replayed rows are not new commits: the journal stays off while they go in.
+        self.store.journal_commits(false);
+        let guard = self.store.begin();
+        let stored = writes.iter().try_for_each(|(spec, upserts, deletes)| {
+            for pairs in upserts {
+                // Taking the row out first is what lets a rollback put it back as it was.
+                if let Some(id) = pairs
+                    .iter()
+                    .find(|p| p.0 == "id")
+                    .and_then(|p| p.1.as_int())
+                {
+                    self.store
+                        .delete(spec, id)
+                        .map_err(|e| DeskError::Replay(format!("{}: {e:?}", spec.name)))?;
+                }
+                self.store
+                    .seed(spec, pairs)
+                    .map_err(|e| DeskError::Replay(format!("{}: {e:?}", spec.name)))?;
+            }
+            deletes.iter().try_for_each(|id| {
+                self.store
+                    .delete(spec, *id)
+                    .map_err(|e| DeskError::Replay(format!("{}: {e:?}", spec.name)))
+            })
+        });
+        let stored_ok = stored.is_ok();
+        let fed = stored.and_then(|()| {
+            self.catalog
+                .apply_feed(&record["feed"])
+                .map_err(|e| DeskError::Feed(e.to_string()))
+        });
+        match &fed {
+            Ok(()) => self.store.release(guard),
+            Err(_) => self.store.rollback(guard),
+        }
+        self.store.journal_commits(true);
+        // A feed applies table by table, so a refused one can leave the catalog
+        // part-changed; it is built again from the store, which holds the rolled
+        // back rows. Only a refusal pays for this.
+        if fed.is_err() && stored_ok {
+            self.catalog = self.read_side_from_store()?;
+        }
+        fed?;
+        if let Some(now) = now {
+            self.clock_ms = now;
+        }
+        Ok(())
+    }
+
     /// The seed clock, milliseconds since the epoch.
     #[must_use]
     pub fn seed_time(&self) -> i64 {
@@ -382,6 +588,58 @@ impl Desk {
             Err(r) => Err(DeskError::Refused(format!("{r:?}"))),
         }
     }
+}
+
+/// The list under `key`: a missing key is empty, anything but a list is refused.
+fn list_under<'a>(entry: &'a J, key: &str, table: &str) -> Result<&'a [J], DeskError> {
+    match entry.get(key) {
+        None => Ok(&[]),
+        Some(J::Array(items)) => Ok(items.as_slice()),
+        Some(_) => Err(DeskError::Replay(format!("{key} of {table} is not a list"))),
+    }
+}
+
+/// One cell of a feed row (as [`polyfill_feed::cell`] renders it) back as a
+/// store value; zammad-desk's `feed_cell`.
+fn feed_cell(j: &J, ty: rails_polyfill::ColumnType) -> Result<Value, DeskError> {
+    use rails_polyfill::ColumnType;
+    let bad = |what: &str| DeskError::Replay(what.to_owned());
+    Ok(match j {
+        J::Null => Value::Nil,
+        J::Bool(b) => Value::Bool(*b),
+        J::Number(n) => n
+            .as_i64()
+            .map_or_else(|| Value::Float(n.as_f64().unwrap_or_default()), Value::Int),
+        J::String(s) => match ty {
+            ColumnType::Date => rails_polyfill::value::parse_date(s)
+                .map(Value::Date)
+                .unwrap_or_else(|| Value::Str(s.clone())),
+            ColumnType::Json => Value::Json(s.clone()),
+            _ => Value::Str(s.clone()),
+        },
+        J::Object(_) if polyfill_feed::read_date(j).is_some() => {
+            Value::Date(polyfill_feed::read_date(j).unwrap_or_default())
+        }
+        J::Object(o) if o.contains_key("f") => polyfill_feed::read_float(j)
+            .map(Value::Float)
+            .ok_or_else(|| bad("a float cell has no readable number"))?,
+        J::Object(o) => match (o.get("epoch"), o.get("usec"), o.get("other")) {
+            (Some(epoch), Some(usec), _) => {
+                let (Some(epoch), Some(usec)) = (epoch.as_i64(), usec.as_i64()) else {
+                    return Err(bad("a time cell is not made of integers"));
+                };
+                Value::Time(epoch.saturating_mul(1_000_000).saturating_add(usec))
+            }
+            (_, _, Some(J::String(kind))) if kind == "BigDecimal" => o
+                .get("s")
+                .and_then(J::as_str)
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(Value::Float)
+                .ok_or_else(|| bad("a decimal cell has no readable number"))?,
+            _ => return Err(bad("a cell is an object of no known kind")),
+        },
+        J::Array(_) => return Err(bad("a cell is an array")),
+    })
 }
 
 /// The default scope of `table`, refused when part of it was not lowered.
