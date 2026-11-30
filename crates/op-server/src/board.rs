@@ -4128,7 +4128,10 @@ mod tests {
         assert!(!nav.contains("<script>"), "{nav}");
         assert!(nav.contains("&lt;script&gt;"), "{nav}");
         let (_, detail) = dual_planes(&rows, &GLOBAL, Some(301), None);
-        assert!(!detail.contains("<script>") && !overview.contains("<script>"), "{detail}");
+        assert!(
+            !detail.contains("<script>") && !overview.contains("<script>"),
+            "{detail}"
+        );
     }
 
     /// `?open=<id>` puts that work package's detail in the right pane and marks
