@@ -238,6 +238,9 @@ pub trait WpStore {
         allow_anonymous: bool,
     ) -> Result<Principal, StoreError>;
     async fn edit_options(&self) -> EditOptions;
+    /// Whether work package type `type_id` is a milestone type (`types.is_milestone`, what
+    /// OpenProject's `WorkPackage#milestone?` reads). An unknown type is not a milestone.
+    async fn type_is_milestone(&self, type_id: i64) -> Result<bool, StoreError>;
     /// Whether the person with this `users.login` watches work package `id`
     /// (`WatcherRepository::is_watching`, the lookup `GET /api/v3/work_packages/:id/watching`
     /// answers from). An unknown login watches nothing.
@@ -298,6 +301,15 @@ pub async fn load_principal(
     mutation::load_principal(pool, &caller_of(who, allow_anonymous), project_id)
         .await
         .map_err(|e| StoreError(e.to_string()))
+}
+
+/// Whether the type is a milestone type; an unknown type is not one.
+pub async fn load_type_is_milestone(pool: &PgPool, type_id: i64) -> Result<bool, StoreError> {
+    Ok(op_db::TypeRepository::new(pool.clone())
+        .find_by_id(type_id)
+        .await
+        .map_err(store_err)?
+        .is_some_and(|t| t.is_milestone))
 }
 
 /// Whether the project exists and is active.
@@ -401,6 +413,10 @@ impl WpStore for PgWpStore {
         }
     }
 
+    async fn type_is_milestone(&self, type_id: i64) -> Result<bool, StoreError> {
+        load_type_is_milestone(&self.pool, type_id).await
+    }
+
     async fn edit_options(&self) -> EditOptions {
         EditOptions {
             statuses: StatusRepository::new(self.pool.clone())
@@ -433,6 +449,25 @@ impl WpStore for PgWpStore {
         }
         .update_unit_of_work(caller, id, dto)
         .await
+    }
+}
+
+/// The one fact about a parent that the mutation boundary's store trait cannot answer.
+/// The parent checks of the create pages ask for it (OpenProject `validate_parent_not_milestone`,
+/// `base_contract.rb:303-307`); it moves into op-services with the other parent validators.
+pub trait ParentStore {
+    async fn type_is_milestone(&self, type_id: i64) -> Result<bool, StoreError>;
+}
+
+impl<S: WpStore> ParentStore for PageStore<'_, S> {
+    async fn type_is_milestone(&self, type_id: i64) -> Result<bool, StoreError> {
+        WpStore::type_is_milestone(self.0, type_id).await
+    }
+}
+
+impl ParentStore for PgMutationStore {
+    async fn type_is_milestone(&self, type_id: i64) -> Result<bool, StoreError> {
+        load_type_is_milestone(&self.pool, type_id).await
     }
 }
 

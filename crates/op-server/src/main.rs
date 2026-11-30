@@ -363,6 +363,9 @@ fn build_router_with(
             get(board::work_package_list).post(board::work_package_create),
         )
         .route("/work_packages/:id", get(board::work_package_detail))
+        .route("/wp", get(board::wp_short_url_root))
+        .route("/wp/", get(board::wp_short_url_root))
+        .route("/wp/*rest", get(board::wp_short_url))
         .route(
             "/work_packages/:id/activity",
             get(board::wp_tabs::work_package_activity),
@@ -690,6 +693,32 @@ mod tests {
             let (status, body) = get(uri).await;
             assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
             assert!(body.contains("not found"), "{uri}: {body}");
+        }
+    }
+
+    /// OpenProject's short URL (`config/routes.rb:72-77`) is a 301 to the full path.
+    #[tokio::test]
+    async fn the_wp_short_url_redirects_permanently() {
+        for (uri, to) in [
+            ("/wp/12", "/work_packages/12"),
+            ("/wp/12.json", "/work_packages/12.json"),
+            ("/wp/12/activity", "/work_packages/12/activity"),
+            ("/wp", "/work_packages"),
+            ("/wp/", "/work_packages"),
+        ] {
+            let response = test_app()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY, "{uri}");
+            assert_eq!(
+                response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok()),
+                Some(to),
+                "{uri}"
+            );
         }
     }
 
