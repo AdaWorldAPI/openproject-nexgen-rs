@@ -8889,6 +8889,30 @@ mod write_path_tests {
         }
     }
 
+    /// A signed-out caller is told to sign in, whatever the work package is: the demo posture
+    /// does not let the anonymous caller write, and nothing is learned about the record.
+    #[tokio::test]
+    async fn signed_out_callers_are_told_to_sign_in_not_that_the_page_is_missing() {
+        let c = cookie();
+        let headers = headers_with_cookie(&c);
+        let present = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        let mut missing = with_perms(&[VIEW_WORK_PACKAGES, LOG_OWN]);
+        missing.wp = Ok(None);
+        for (label, fake) in [("present", &present), ("missing", &missing)] {
+            for anon in [false, true] {
+                let cx = ctx(None, &headers, anon);
+                let resp = time_log::form_core(fake, 101, &cx, today()).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label} {anon}");
+                assert!(body(resp).await.contains("needs a signed-in user"));
+                let form = time_form(&c, &actor_key(None), &[]);
+                let resp = time_log::create_core(fake, &cx, &form).await;
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{label} {anon}");
+                assert!(body(resp).await.contains("needs a signed-in user"));
+                assert!(entries(fake).is_empty());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_form_opens_on_today_with_the_active_activities_and_a_token() {
         let (who, c) = (alice(), cookie());
