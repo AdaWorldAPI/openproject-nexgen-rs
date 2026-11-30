@@ -15,8 +15,18 @@
 //! with cells as in [`crate::snapshot`]. Every slice table is fed to the
 //! catalog, a table without seed rows as an empty one, so reading it answers
 //! no rows instead of being refused as unknown.
+//!
+//! Writes go through [`Desk::write`]: the store is lent to a polyfill
+//! [`Ctx`] for the length of one write (`lifecycle::save`, `Store::insert`,
+//! transactions), and every commit it makes is numbered, recorded (when
+//! [`Desk::keep_records`] is on) and delivered to the catalog before `write`
+//! returns, as zammad-desk's `feed` / `take_records` do. Lending instead of
+//! owning a `Ctx` keeps `Desk` `Send`: a `Ctx` holds a `Box<dyn Host>`. The
+//! `Ctx` is fresh for every write, so settings and the current user are set by
+//! the write itself.
 
-use rails_polyfill::{Commit, Store, TableChange, TableSpec, Value};
+pub use rails_polyfill::NoHost;
+use rails_polyfill::{Commit, Ctx, Host, Store, TableChange, TableSpec, Value};
 use serde_json::{json, Value as J};
 
 use crate::generated::MODELS;
@@ -31,6 +41,9 @@ pub enum DeskError {
     Feed(String),
     /// The catalog refused a read; the refusal is named.
     Refused(String),
+    /// A write returned with transactions still open (a `?` between `begin`
+    /// and `release`, say). Their writes were undone; how many were open.
+    OpenTransaction(u32),
 }
 
 impl std::fmt::Display for DeskError {
@@ -39,6 +52,12 @@ impl std::fmt::Display for DeskError {
             DeskError::Seed(e) => write!(f, "seed: {e}"),
             DeskError::Feed(e) => write!(f, "feed: {e}"),
             DeskError::Refused(e) => write!(f, "refused: {e}"),
+            DeskError::OpenTransaction(n) => {
+                write!(
+                    f,
+                    "a write left {n} transaction(s) open; their writes were undone"
+                )
+            }
         }
     }
 }
@@ -71,6 +90,40 @@ pub struct Desk {
     /// Committed writes the catalog has not taken yet, oldest first.
     unfed: Vec<Commit>,
     seed_time: i64,
+    /// The clock the next write's `Ctx` is given, milliseconds since the epoch
+    /// (`Ctx::now`'s unit).
+    clock_ms: i64,
+    /// Commits made through [`Desk::write`] so far.
+    seq: i64,
+    /// Records of commits nobody has taken yet, oldest first.
+    records: Vec<J>,
+    keep: bool,
+}
+
+/// What a write returned, and whether the catalog took its commits.
+#[derive(Debug)]
+pub struct Written<T, E> {
+    /// The write's own result. Its commits are in the store either way.
+    pub outcome: Result<T, E>,
+    /// `Err` when the catalog refused a commit: the commit stays queued (see
+    /// [`Desk::feed`]) and reads lag the store until it is taken.
+    pub delivered: Result<(), DeskError>,
+}
+
+/// Gives the lent store back to the desk when dropped, a panicking write
+/// included, so a failed write never leaves the desk with an empty store. A
+/// transaction the write left open is undone first, so the returned store
+/// journals the next write.
+struct Lent<'a> {
+    slot: &'a mut Store,
+    ctx: Ctx,
+}
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        self.ctx.store.abandon_open();
+        std::mem::swap(self.slot, &mut self.ctx.store);
+    }
 }
 
 /// The spec of a slice table by name.
@@ -146,11 +199,16 @@ impl Desk {
         if !empty.is_empty() {
             unfed.push(Commit { tables: empty });
         }
+        let seed_time = doc.get("seed_time").and_then(J::as_i64).unwrap_or_default();
         let mut desk = Desk {
             store,
             catalog: quack_shadow::Catalog::new(),
             unfed,
-            seed_time: doc.get("seed_time").and_then(J::as_i64).unwrap_or_default(),
+            seed_time,
+            clock_ms: seed_time,
+            seq: 0,
+            records: Vec::new(),
+            keep: false,
         };
         desk.deliver()?;
         Ok(desk)
@@ -177,6 +235,96 @@ impl Desk {
     #[must_use]
     pub fn unfed(&self) -> usize {
         self.unfed.len()
+    }
+
+    /// Runs one write against the store through a polyfill [`Ctx`] stamped
+    /// with the desk clock, then numbers and records the commits it made and
+    /// delivers them to the catalog. A write that rolled back leaves no commit,
+    /// so it takes no number and leaves no record.
+    ///
+    /// `Err` only when the write returned with transactions still open: their
+    /// writes are undone and nothing of them is kept. Otherwise [`Written`]
+    /// carries the write's result and, separately, whether the catalog took
+    /// its commits; a refused commit does not undo the write.
+    pub fn write<T, E>(
+        &mut self,
+        host: Box<dyn Host>,
+        f: impl FnOnce(&mut Ctx) -> Result<T, E>,
+    ) -> Result<Written<T, E>, DeskError> {
+        let mut lent = Lent {
+            ctx: Ctx::new(host, self.clock_ms),
+            slot: &mut self.store,
+        };
+        std::mem::swap(lent.slot, &mut lent.ctx.store);
+        let outcome = f(&mut lent.ctx);
+        let now = lent.ctx.now;
+        let left_open = lent.ctx.store.abandon_open();
+        drop(lent);
+        // Commits the write made outside the open transaction are kept.
+        self.collect_at(now);
+        let delivered = self.deliver();
+        if left_open > 0 {
+            return Err(DeskError::OpenTransaction(left_open));
+        }
+        Ok(Written { outcome, delivered })
+    }
+
+    /// Numbers the store's new commits, records them when records are kept,
+    /// and delivers every unfed commit to the catalog, oldest first.
+    pub fn feed(&mut self) -> Result<(), DeskError> {
+        self.collect();
+        self.deliver()
+    }
+
+    fn collect(&mut self) {
+        self.collect_at(self.clock_ms);
+    }
+
+    /// Numbers and records the store's new commits, stamping records with
+    /// `now`, the clock the write that made them ran with.
+    fn collect_at(&mut self, now: i64) {
+        for commit in self.store.take_commits() {
+            self.seq = self.seq.saturating_add(1);
+            if self.keep {
+                self.records.push(json!({
+                    "seq": self.seq,
+                    "now": now,
+                    "feed": polyfill_feed::feed_json(&commit).unwrap_or(J::Null),
+                }));
+            }
+            self.unfed.push(commit);
+        }
+    }
+
+    /// Whether commits leave a record for [`Desk::take_records`]. Off by
+    /// default. The sequence number advances either way; switching records
+    /// off drops the ones not taken yet.
+    pub fn keep_records(&mut self, on: bool) {
+        self.collect();
+        self.keep = on;
+        if !on {
+            self.records.clear();
+        }
+    }
+
+    /// One record per commit since the last call, oldest first:
+    /// `{"seq": n, "now": <ms>, "feed": <the commit rendered as a feed>}`. A
+    /// commit the catalog has not taken yet has its record all the same; one
+    /// that cannot be rendered has a `null` feed.
+    pub fn take_records(&mut self) -> Vec<J> {
+        self.collect();
+        std::mem::take(&mut self.records)
+    }
+
+    /// Commits made through [`Desk::write`] so far.
+    #[must_use]
+    pub fn seq(&self) -> i64 {
+        self.seq
+    }
+
+    /// The clock the next write is stamped with, in milliseconds.
+    pub fn set_clock(&mut self, ms: i64) {
+        self.clock_ms = ms;
     }
 
     /// The seed clock, milliseconds since the epoch.
