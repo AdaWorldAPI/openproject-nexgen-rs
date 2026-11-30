@@ -4,9 +4,11 @@
 # =============================================================================
 # Stage 1: Build
 # =============================================================================
-# Toolchain MUST match rust-toolchain.toml's channel (Docker Hub publishes
-# `1.100`, not `1.100.1`; rustup installs the exact channel from the file);
-# an older base (this was pinned at 1.85) fails the build outright.
+# The toolchain comes from rust-toolchain.toml (1.100.1), copied below: rustup in
+# the base image installs that exact channel on the first cargo call, so the
+# build follows the pin even while no `rust:1.100.1-*` image is published (the
+# newest official image is 1.100.0). The base only needs to be close enough
+# that the install is small.
 FROM rust:1.100-slim-bookworm AS builder
 
 # Install build dependencies. `git` lets cargo fetch the AdaWorldAPI git
@@ -32,8 +34,14 @@ WORKDIR /app
 # There is no Cargo.lock in the repository (it is gitignored on purpose: the
 # workspace compiles from the latest resolution, commit 27f2c1b), so only
 # Cargo.toml is copied. Copying Cargo.lock would fail on a fresh clone.
-COPY Cargo.toml ./
+COPY Cargo.toml rust-toolchain.toml ./
+# Install the pinned toolchain in its own layer, so a source change does not
+# download it again.
+RUN rustup show active-toolchain || rustup toolchain install
 COPY crates/ crates/
+# The crypto backends cfgs (curve25519_dalek_backend="serial", poly1305_force_soft)
+# live in .cargo/config.toml; without it the image would build the AVX2 backends.
+COPY .cargo/ .cargo/
 
 # SQLx is used in *offline* mode (no DB reachable at build time). The query
 # metadata is embedded via `sqlx::migrate!`, which is compile-time-checked

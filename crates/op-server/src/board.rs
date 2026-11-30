@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use a2ui_layout::{LayoutMode, Region, RIGHT_SLIM_PX, ZONES_CSS};
-use axum::extract::{Extension, Form, Path, State};
+use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 
@@ -426,7 +426,10 @@ struct OwnedRow {
 }
 
 /// GET `/` — the kanban board.
-pub async fn board_page(State(state): State<Arc<AppState>>) -> Html<String> {
+pub async fn board_page(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Html<String> {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("OpenProject RS — Board", "the board");
     };
@@ -450,9 +453,10 @@ pub async fn board_page(State(state): State<Arc<AppState>>) -> Html<String> {
         projects.len(),
         statuses.len(),
     );
-    let fragment = render_board(&statuses, &wps, &projects);
+    let fragment = render_board(&statuses, &wps, &projects, sort_order(&query, "subject"));
 
-    Html(page_shell(
+    Html(page_shell_at(
+        "/",
         "OpenProject RS — Board",
         &format!("{header}<main>{fragment}</main>"),
     ))
@@ -469,6 +473,7 @@ fn render_board(
     statuses: &[StatusRow],
     wps: &[op_db::work_packages::WorkPackageRow],
     projects: &[ProjectRow],
+    subject_order: Option<bool>,
 ) -> String {
     let class = project_work_item();
     let basis = wp_basis();
@@ -490,6 +495,10 @@ fn render_board(
         let mut in_status: Vec<&op_db::work_packages::WorkPackageRow> =
             wps.iter().filter(|w| w.status_id == status.id).collect();
         in_status.sort_by_key(|w| w.id);
+        // `?sort=subject:asc|desc` orders each status column by subject.
+        if let Some(asc) = subject_order {
+            sort_by_text(&mut in_status, asc, |w| w.subject.clone());
+        }
         let count = in_status.len() as u32;
 
         for (i, wp) in in_status.into_iter().enumerate() {
@@ -602,13 +611,80 @@ fn not_connected_page(title: &str, subject: &str) -> Html<String> {
 /// A small breadcrumb back to the board, prepended above every detail page.
 const BREADCRUMB: &str = "<p class=\"breadcrumb\"><a href=\"/\">← Board</a></p>";
 
-/// Breadcrumb + "Edit" link, used above the two detail pages (work
-/// package / project) so the reader lands directly on the render-bake
-/// `HtmlForm` edit route for that record.
-fn detail_toolbar(edit_href: &str) -> String {
-    format!(
-        "<p class=\"breadcrumb\"><a href=\"/\">← Board</a> · <a href=\"{edit_href}\" class=\"edit-link\">✎ Edit</a></p>"
-    )
+/// Breadcrumb, plus an "Edit" link to the render-bake `HtmlForm` edit route
+/// when the caller may edit the record. The link is shown exactly when the
+/// edit form would open (the same authorization), so it never leads to a 403.
+fn detail_toolbar(edit_href: Option<&str>) -> String {
+    match edit_href {
+        Some(href) => format!(
+            "<p class=\"breadcrumb\"><a href=\"/\">← Board</a> · <a href=\"{}\" class=\"edit-link\">✎ Edit</a></p>",
+            esc(href)
+        ),
+        None => BREADCRUMB.to_string(),
+    }
+}
+
+/// The order a `?sort=<column>:asc|desc` query asks for on `column`
+/// (`Some(true)` ascending), as the list template's sortable header links it.
+/// Any other value, or another column, asks for nothing.
+fn sort_order(query: &HashMap<String, String>, column: &str) -> Option<bool> {
+    let (col, dir) = query.get("sort")?.split_once(':')?;
+    if col != column {
+        return None;
+    }
+    match dir {
+        "asc" => Some(true),
+        "desc" => Some(false),
+        _ => None,
+    }
+}
+
+/// Sorts `items` by the lower-cased `key`, ascending or descending, keeping
+/// equal keys in their incoming order in both directions.
+fn sort_by_text<T>(items: &mut [T], ascending: bool, key: impl Fn(&T) -> String) {
+    if ascending {
+        items.sort_by_cached_key(|i| key(i).to_lowercase());
+    } else {
+        items.sort_by_cached_key(|i| std::cmp::Reverse(key(i).to_lowercase()));
+    }
+}
+
+/// The detail toolbar for work package `id`: an Edit link only when the edit
+/// handlers would accept this caller (the same `authorize_update` they run).
+/// A store fault hides the link and is logged; the page still renders.
+async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -> String {
+    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    let may_edit = match mutation::authorize_update(&PageStore(store), &caller, id).await {
+        Ok(_) => true,
+        Err(MutationError::Store(e)) => {
+            tracing::warn!(work_package = id, error = %e, "detail page: edit permission not checked");
+            false
+        }
+        Err(_) => false,
+    };
+    let edit_href = format!("/work_packages/{id}/edit");
+    detail_toolbar(may_edit.then_some(edit_href.as_str()))
+}
+
+/// The detail toolbar for a project: an Edit link only when the edit handlers
+/// would accept this caller (the same principal and permission check). A store
+/// fault hides the link and is logged; the page still renders.
+async fn project_detail_toolbar(
+    pool: &sqlx::PgPool,
+    ctx: &WriteCtx<'_>,
+    row: &ProjectRow,
+) -> String {
+    let may_edit = match write_guard::load_principal(pool, ctx.who, row.id, ctx.allow_anonymous)
+        .await
+    {
+        Ok(principal) => write_guard::may(&principal, row.active, EDIT_PROJECT),
+        Err(e) => {
+            tracing::warn!(project = row.id, error = %e.0, "detail page: edit permission not checked");
+            false
+        }
+    };
+    let edit_href = format!("/projects/{}/edit", row.id);
+    detail_toolbar(may_edit.then_some(edit_href.as_str()))
 }
 
 // ── Work package detail ──────────────────────────────────────────────
@@ -622,6 +698,8 @@ fn detail_toolbar(edit_href: &str) -> String {
 pub async fn work_package_detail(
     Path(id): Path<i64>,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Work package", "this page").into_response();
@@ -683,7 +761,7 @@ pub async fn work_package_detail(
         .unwrap_or_else(|| format!("#{}", wp.author_id));
 
     let assignee_name = match wp.assigned_to_id {
-        Some(uid) => UserRepository::new(pool)
+        Some(uid) => UserRepository::new(pool.clone())
             .find_by_id(uid)
             .await
             .ok()
@@ -703,8 +781,11 @@ pub async fn work_package_detail(
         &assignee_name,
     );
 
-    let toolbar = detail_toolbar(&format!("/work_packages/{id}/edit"));
-    Html(page_shell(
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    let toolbar = wp_detail_toolbar(&PgWpStore { pool: pool.clone() }, &ctx, id).await;
+    Html(page_shell_at(
+        "/",
         &format!("Work package #{id} — {}", esc(&wp.subject)),
         &format!("{toolbar}<main>{fragment}</main>"),
     ))
@@ -1073,6 +1154,10 @@ fn lookup<T, E: std::fmt::Display>(
     }
 }
 
+/// The answer to a signed-out edit attempt, for work packages and projects alike.
+const SIGN_IN_TO_EDIT: &str =
+    "Editing needs a signed-in user. Sign in, or ask the administrator to configure sign-in.";
+
 /// The page answer to a work-package mutation the boundary refused or could not perform.
 ///
 /// Authorization is decided by `op_services::work_packages::mutation` (the same decision the JSON
@@ -1080,9 +1165,8 @@ fn lookup<T, E: std::fmt::Display>(
 /// fault 500 without the database error echoed. Nothing else reaches a page from the boundary.
 fn mutation_error_page(e: MutationError, id: i64) -> Response {
     match e {
-        MutationError::Unauthenticated | MutationError::Forbidden => {
-            forbidden("You are not allowed to edit this work package.")
-        }
+        MutationError::Unauthenticated => forbidden(SIGN_IN_TO_EDIT),
+        MutationError::Forbidden => forbidden("You are not allowed to edit this work package."),
         MutationError::NotFound => status_page(
             StatusCode::NOT_FOUND,
             "Work package not found",
@@ -1119,7 +1203,8 @@ async fn edit_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> R
     let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
 
     let fragment = render_wp_edit(&wp, &statuses, &types, &priorities, &users, &token);
-    let mut resp = Html(page_shell(
+    let mut resp = Html(page_shell_at(
+        "/",
         &format!("Edit work package #{id}"),
         &format!("{BREADCRUMB}<main>{fragment}</main>"),
     ))
@@ -1514,19 +1599,26 @@ fn parse_wp_update(
 /// GET `/projects` — the project list page. Closes the `nav::menu()`
 /// "Projects" link's connectivity gap: without this route, the
 /// menu-derived link points at a 404.
-pub async fn project_index(State(state): State<Arc<AppState>>) -> Html<String> {
+pub async fn project_index(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Html<String> {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Projects", "the project list");
     };
 
-    let projects = ProjectRepository::new(pool)
+    let mut projects = ProjectRepository::new(pool)
         .find_all(200, 0)
         .await
         .unwrap_or_default();
+    if let Some(asc) = sort_order(&query, "name") {
+        sort_by_text(&mut projects, asc, |p| p.name.clone());
+    }
 
     let fragment = render_project_index(&projects);
 
-    Html(page_shell(
+    Html(page_shell_at(
+        "/projects",
         "Projects",
         &format!("{BREADCRUMB}<main>{fragment}</main>"),
     ))
@@ -1633,6 +1725,9 @@ fn render_project_index(projects: &[ProjectRow]) -> String {
 pub async fn project_detail(
     Path(id): Path<i64>,
     State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
 ) -> Html<String> {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Project", "this page");
@@ -1644,7 +1739,8 @@ pub async fn project_detail(
         .ok()
         .flatten()
     else {
-        return Html(page_shell(
+        return Html(page_shell_at(
+            "/projects",
             "Project not found",
             &format!("<main><p class=\"empty\">Project #{id} not found.</p></main>"),
         ));
@@ -1657,16 +1753,22 @@ pub async fn project_detail(
     // the child list view under the parent detail, Lego-style, instead
     // of leaving the reader to navigate away and filter by hand.
     if nav::route_for("ProjectWorkItem").is_some() {
-        let items = op_db::WorkPackageRepository::new(pool)
+        let mut items = op_db::WorkPackageRepository::new(pool.clone())
             .find_by_project(id, op_db::repository::Pagination::new(500, 0))
             .await
             .map(|p| p.items)
             .unwrap_or_default();
+        if let Some(asc) = sort_order(&query, "subject") {
+            sort_by_text(&mut items, asc, |w| w.subject.clone());
+        }
         fragment.push_str(&render_project_work_items_stack(&items));
     }
 
-    let toolbar = detail_toolbar(&format!("/projects/{id}/edit"));
-    Html(page_shell(
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    let toolbar = project_detail_toolbar(&pool, &ctx, &row).await;
+    Html(page_shell_at(
+        "/projects",
         &format!("Project — {}", esc(&row.name)),
         &format!("{toolbar}<main>{fragment}</main>"),
     ))
@@ -1870,7 +1972,8 @@ pub async fn project_edit_form(
     let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
 
     let fragment = render_project_edit(&row, &token);
-    let mut resp = Html(page_shell(
+    let mut resp = Html(page_shell_at(
+        "/projects",
         &format!("Edit project #{id}"),
         &format!("{BREADCRUMB}<main>{fragment}</main>"),
     ))
@@ -1904,6 +2007,8 @@ async fn authorize_project(
             .map_err(|e: StoreError| internal_error(e))?;
     if write_guard::may(&principal, project.active, permission) {
         Ok(())
+    } else if matches!(principal, Principal::Anonymous { allowed: false }) {
+        Err(forbidden(SIGN_IN_TO_EDIT))
     } else {
         Err(forbidden("You are not allowed to edit this project."))
     }
@@ -2062,17 +2167,24 @@ fn parse_project_update(form: &HashMap<String, String>) -> UpdateProjectDto {
 /// top of the `html_list_view` spine markup (`.ogar-list`, `table.list`,
 /// `tr.group`, `.progress`).
 fn page_shell(title: &str, body_html: &str) -> String {
-    page_shell_with(title, body_html, &layout::default_region_mask())
+    page_shell_at("", title, body_html)
+}
+
+/// [`page_shell`] for the page at `current`, whose side-menu entry is marked
+/// `aria-current="page"` ([`layout::left_menu_html_at`]).
+fn page_shell_at(current: &str, title: &str, body_html: &str) -> String {
+    page_shell_with_at(current, title, body_html, &layout::default_region_mask())
 }
 
 /// Theme rules on top of the shared `a2ui-layout` grid. Pages use
 /// [`LayoutMode::MainWide`] (210px nav | center | 70px quick menu; at 1920px
 /// the center is 2 x 820). The shared grid only covers widths that fit the
 /// chrome; below that a wrap breakpoint is the theme's job (`Budget::for_viewport`
-/// docs): at 640px and below the side menu is hidden and the center is the
-/// only column, the top bar carrying the same live links ([`nav::menu`]). A
-/// page without the side menu would otherwise put its center into the 210px
-/// slot, so its grid drops that column.
+/// docs): at 640px and below the body is one block, as zammad-rs's
+/// `.a2-body.mode-main-wide{display:block}`: the side menu stacks above the
+/// center as a wrapping row of its links, so every page stays reachable on a
+/// phone, and only the right rail is hidden. A page without the side menu would
+/// otherwise put its center into the 210px slot, so its grid drops that column.
 fn body_grid_css(regions: &WideFieldMask) -> String {
     let mut css = String::new();
     if !layout::region_on(regions, "left_menu") {
@@ -2081,12 +2193,16 @@ fn body_grid_css(regions: &WideFieldMask) -> String {
             LayoutMode::MainWide.class()
         ));
     }
-    css.push_str(
-        "  @media (max-width: 640px) { .a2-body, .a2-body.mode-main-wide { grid-template-columns: minmax(0, 1fr); } \
-         aside.sidemenu-region { display: none; } nav.topnav { flex-wrap: wrap; } }\n",
-    );
     css
 }
+
+/// The phone rules (see [`body_grid_css`]). Emitted after every theme rule:
+/// they override the theme's own side-menu padding and height, which have the
+/// same specificity, so they must come later to win.
+const PHONE_CSS: &str = "  @media (max-width: 640px) { .a2-body, .a2-body.mode-main-wide { display: block; } \
+     aside.sidemenu-region { min-height: 0; padding: 0.25rem 0; } aside.sidemenu-region.rightmenu { display: none; } \
+     .sidemenu-primary { display: flex; flex-wrap: wrap; } .sidemenu-primary a { padding: 0.4rem 0.75rem; } \
+     nav.topnav { flex-wrap: wrap; } }\n";
 
 /// [`page_shell`] with an explicit region mask. Layer-0 region composition:
 /// which chrome regions render is a masked ClassView (crate::layout). The
@@ -2094,7 +2210,17 @@ fn body_grid_css(regions: &WideFieldMask) -> String {
 /// footer are gated by the mask. Zones use the shared `a2ui-layout`
 /// vocabulary: op `header` = `TopBar`, `left_menu` = `LeftNav`, `main` =
 /// `Center`, `right_menu` = `RightPanel`, `footer` = `BottomBar`.
+#[cfg(test)]
 fn page_shell_with(title: &str, body_html: &str, regions: &WideFieldMask) -> String {
+    page_shell_with_at("", title, body_html, regions)
+}
+
+fn page_shell_with_at(
+    current: &str,
+    title: &str,
+    body_html: &str,
+    regions: &WideFieldMask,
+) -> String {
     let header_region = if layout::region_on(regions, "header") {
         format!(
             "<nav class=\"{} topnav\">{}{}</nav>",
@@ -2109,7 +2235,7 @@ fn page_shell_with(title: &str, body_html: &str, regions: &WideFieldMask) -> Str
         format!(
             "<aside class=\"{} sidemenu-region\">{}</aside>",
             Region::LeftNav.marker(),
-            layout::left_menu_html()
+            layout::left_menu_html_at(current)
         )
     } else {
         String::new()
@@ -2239,10 +2365,11 @@ fn page_shell_with(title: &str, body_html: &str, regions: &WideFieldMask) -> Str
   .sidemenu ul {{ list-style: none; margin: 0; padding: 0; }}
   .sidemenu-primary a {{ display: block; padding: 0.5rem 1.25rem; color: var(--brand-side-fg); font-weight: 600; }}
   .sidemenu-primary a:hover {{ background: var(--brand-side-hover); text-decoration: none; }}
+  .sidemenu-primary a[aria-current="page"] {{ background: var(--brand-side-hover); box-shadow: inset 3px 0 0 var(--brand-accent); }}
   .sidemenu-soon-label {{ padding: 0.75rem 1.25rem 0.25rem; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--brand-side-fg); opacity: 0.6; }}
   .sidemenu-soon li span {{ display: block; padding: 0.35rem 1.25rem; color: var(--brand-side-fg); opacity: 0.45; font-size: 0.85rem; cursor: not-allowed; }}
   footer.page-footer {{ padding: 0.75rem 1.5rem; background: var(--brand-side-bg); color: var(--brand-side-fg); opacity: 0.9; font-size: 0.75rem; }}
-</style>
+{phone_css}</style>
 </head>
 <body>
 <div class="a2-shell">{header}<div class="a2-body {mode}">{left_menu}<div class="{center}">{body_html}</div>{right_menu}</div>{footer}</div>
@@ -2250,6 +2377,7 @@ fn page_shell_with(title: &str, body_html: &str, regions: &WideFieldMask) -> Str
 </html>"#,
         zones_css = ZONES_CSS,
         body_grid = body_grid_css(regions),
+        phone_css = PHONE_CSS,
         brand_vars = crate::brand::current().css_vars(),
         mode = LayoutMode::MainWide.class(),
         center = Region::Center.marker(),
@@ -2388,15 +2516,45 @@ mod tests {
         );
     }
 
-    /// At phone width the side menu is hidden and the center is the only
-    /// column; the rule comes after `ZONES_CSS` so it overrides the shared grid.
+    /// At phone width the body is one block: the side menu stacks above the
+    /// center instead of being hidden (zammad-rs's rule), only the right rail
+    /// is hidden, and the rule comes after `ZONES_CSS` so it overrides the
+    /// shared grid.
     #[test]
-    fn a_phone_width_page_is_one_column_and_the_override_follows_the_shared_grid() {
+    fn a_phone_width_page_stacks_the_side_menu_and_the_override_follows_the_shared_grid() {
         let html = page_shell("t", "<p>x</p>");
-        let phone = "@media (max-width: 640px) { .a2-body, .a2-body.mode-main-wide { grid-template-columns: minmax(0, 1fr); } aside.sidemenu-region { display: none; } nav.topnav { flex-wrap: wrap; } }";
-        assert!(html.contains(phone), "{html}");
+        let at = html
+            .find("@media (max-width: 640px) { .a2-body")
+            .expect("phone rule present");
+        let phone = &html[at..at + html[at..].find("}\n").expect("rule ends") + 1];
+        assert!(
+            phone.contains(".a2-body, .a2-body.mode-main-wide { display: block; }"),
+            "{phone}"
+        );
+        assert!(
+            phone.contains("aside.sidemenu-region.rightmenu { display: none; }"),
+            "{phone}"
+        );
+        // The side menu itself is never hidden at phone width.
+        assert!(
+            !phone.contains("aside.sidemenu-region { display: none"),
+            "{phone}"
+        );
+        assert!(
+            !phone.contains("aside.sidemenu-region{display:none"),
+            "{phone}"
+        );
+        // The overrides must come after the theme's own side-menu rules (same
+        // specificity), or the theme's padding and min-height win on phones.
+        for theme_rule in [
+            "aside.sidemenu-region { background",
+            ".sidemenu-primary a { display: block",
+        ] {
+            let theme = html.find(theme_rule).expect("theme rule present");
+            assert!(at > theme, "the phone rule must follow `{theme_rule}`");
+        }
         let zones = html.find(ZONES_CSS).expect("shared grid present");
-        let ours = html.find(phone).expect("phone rule present");
+        let ours = at;
         assert!(
             ours > zones,
             "the override must come after the shared grid to win"
@@ -2478,13 +2636,81 @@ mod tests {
         ];
         let projects = vec![project(10, "Nexgen")];
 
-        let html = render_board(&statuses, &wps, &projects);
+        let html = render_board(&statuses, &wps, &projects, None);
 
         assert!(html.contains("Fix the login bug"), "{html}");
         assert!(html.contains("Write the board page"), "{html}");
         assert!(html.contains("In Progress"), "{html}");
         assert!(html.contains("New"), "{html}");
         assert!(html.contains("Nexgen"), "{html}");
+    }
+
+    /// `?sort=subject:asc|desc` orders each status column by subject,
+    /// case-folded; without it the column stays in id order.
+    #[test]
+    fn the_board_sorts_each_status_column_by_subject_when_asked() {
+        let statuses = vec![status(1, "New", 1)];
+        let wps = vec![
+            work_package(101, "beta", 10, 1, 0),
+            work_package(102, "Alpha", 10, 1, 0),
+            work_package(103, "gamma", 10, 1, 0),
+        ];
+        let projects = vec![project(10, "Nexgen")];
+        let order = |html: &str| -> Vec<usize> {
+            ["Alpha", "beta", "gamma"]
+                .iter()
+                .map(|t| html.find(t).expect("subject rendered"))
+                .collect()
+        };
+        let asc = order(&render_board(&statuses, &wps, &projects, Some(true)));
+        assert!(asc[0] < asc[1] && asc[1] < asc[2], "{asc:?}");
+        let desc = order(&render_board(&statuses, &wps, &projects, Some(false)));
+        assert!(desc[0] > desc[1] && desc[1] > desc[2], "{desc:?}");
+        // No sort: id order (beta 101, Alpha 102, gamma 103).
+        let none = order(&render_board(&statuses, &wps, &projects, None));
+        assert!(none[1] < none[0] && none[0] < none[2], "{none:?}");
+    }
+
+    #[test]
+    fn a_sort_query_names_its_column_and_direction() {
+        let q = |v: &str| HashMap::from([("sort".to_string(), v.to_string())]);
+        assert_eq!(sort_order(&q("subject:asc"), "subject"), Some(true));
+        assert_eq!(sort_order(&q("subject:desc"), "subject"), Some(false));
+        assert_eq!(
+            sort_order(&q("name:asc"), "subject"),
+            None,
+            "another column"
+        );
+        assert_eq!(sort_order(&q("subject:sideways"), "subject"), None);
+        assert_eq!(sort_order(&q("subject"), "subject"), None);
+        assert_eq!(sort_order(&HashMap::new(), "subject"), None);
+    }
+
+    /// Equal keys keep their incoming order in both directions.
+    #[test]
+    fn a_text_sort_keeps_ties_in_order_both_ways() {
+        let mut items = vec![(1, "b"), (2, "A"), (3, "a"), (4, "c")];
+        sort_by_text(&mut items, true, |i| i.1.to_string());
+        assert_eq!(items.iter().map(|i| i.0).collect::<Vec<_>>(), [2, 3, 1, 4]);
+        let mut items = vec![(1, "b"), (2, "A"), (3, "a"), (4, "c")];
+        sort_by_text(&mut items, false, |i| i.1.to_string());
+        assert_eq!(items.iter().map(|i| i.0).collect::<Vec<_>>(), [4, 1, 2, 3]);
+    }
+
+    /// The Edit link is shown only when the caller may edit; otherwise the
+    /// toolbar is the plain breadcrumb, so no visible link leads to a 403.
+    #[test]
+    fn the_detail_toolbar_links_edit_only_when_allowed() {
+        let shown = detail_toolbar(Some("/work_packages/7/edit"));
+        assert!(
+            shown.contains("href=\"/work_packages/7/edit\" class=\"edit-link\""),
+            "{shown}"
+        );
+        let hidden = detail_toolbar(None);
+        assert!(!hidden.contains("edit-link"), "{hidden}");
+        assert_eq!(hidden, BREADCRUMB);
+        // The href is escaped.
+        assert!(detail_toolbar(Some("/x\"y")).contains("/x&quot;y"));
     }
 
     /// Proves the detail-view render path (`render_detail` /
@@ -3795,6 +4021,38 @@ mod write_path_tests {
         assert!(
             allowed > 0 && refused_n > 0 && not_found > 0,
             "{allowed}/{refused_n}/{not_found}"
+        );
+    }
+
+    /// The detail page's Edit link follows the edit form's own decision for
+    /// every kind of caller: shown exactly when `edit_form_core` answers 200.
+    #[tokio::test]
+    async fn the_detail_page_shows_edit_exactly_when_the_edit_form_opens() {
+        let alice = alice();
+        let none = HeaderMap::new();
+        let member = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let elsewhere = Fake::new().member_of(OTHER_PROJECT, &[EDIT_WORK_PACKAGES]);
+        let mut broken = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        broken.wp = Err(StoreError("connection reset".into()));
+        let cases: [(&str, &Fake, Option<&Who>, bool); 4] = [
+            ("member with edit", &member, Some(&alice), true),
+            ("member of another project", &elsewhere, Some(&alice), false),
+            ("signed out", &member, None, false),
+            ("store fault", &broken, Some(&alice), false),
+        ];
+        let mut shown_any = false;
+        for (label, store, who, expect) in cases {
+            let cx = ctx(who, &none, false);
+            let form_opens = edit_form_core(store, 101, &cx).await.status() == StatusCode::OK;
+            let toolbar = wp_detail_toolbar(store, &cx, 101).await;
+            let shown = toolbar.contains("href=\"/work_packages/101/edit\"");
+            assert_eq!(shown, expect, "{label}: {toolbar}");
+            assert_eq!(shown, form_opens, "{label}: link and form disagree");
+            shown_any |= shown;
+        }
+        assert!(
+            shown_any,
+            "the link is shown for someone, or this proves nothing"
         );
     }
 }

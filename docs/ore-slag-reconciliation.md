@@ -640,13 +640,18 @@ the same two readings. Its residuals map onto `OwnerStage`: `Ore` maps to
 
 - OpenProject `AdaWorldAPI/openproject` at `2725194454c895dfab6ff2685d9688b0cba53068`
   (the revision the traces record).
-- ruff pinned at `RUFF_REV` (`79ed2ba`) in `crates/op-codegen-pipeline/src/lib.rs`.
-- The Charon store is committed. Its revisions are in `oracle/charon/PROVENANCE.txt`.
+- ruff pinned at `RUFF_REV` (`180cf4f`) in `crates/op-codegen-pipeline/src/lib.rs`.
+- The Charon store is committed. Its tool revisions are in `oracle/charon/PROVENANCE.txt`.
+  That file's `nexgen:` line names `8d38cd3`, but the store does not reproduce there; it
+  reproduces byte for byte at `11d779f` (op-contracts, op-services), `18057aa` (op-api)
+  and `bf3fb33` (all three, no sqlx patch needed with sqlx 0.8.6), measured by
+  `oracle/crosscheck/charon_extract.sh`. The line is left as it is because the
+  reconciliation output records it; correcting it means regenerating that output.
   Re-run Charon only when a hashed file changed; the reconciliation fails on a stale
   file. The store holds op-contracts, op-services and op-api. Extract one crate at a
   time (`charon cargo --dest-file <crate>.llbc` in the crate directory, nightly
   toolchain and the extraction-only sqlx-postgres patch from `PROVENANCE.txt`), then
-  `CHARON_TSV=1 ruff_charon import <dir> <crate>.llbc <crate>` per crate and copy the
+  `ruff_charon import <dir> <crate>.llbc <crate>` per crate and copy the
   four `.tsv` files into `oracle/charon/`. `op_api.rows.tsv` is about 20 MB because
   Charon harvests the crate's monomorphized dependency graph.
 

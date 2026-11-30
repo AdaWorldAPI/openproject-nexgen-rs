@@ -118,6 +118,25 @@ impl Store {
         Snapshot(self.undo.len())
     }
 
+    /// Transactions begun and not yet released or rolled back.
+    #[must_use]
+    pub fn open_transactions(&self) -> u32 {
+        self.open
+    }
+
+    /// Undoes every write of every open transaction and closes them all, for a
+    /// caller that returned (or unwound) with one still open. Returns how many
+    /// were open. With none open it does nothing.
+    pub fn abandon_open(&mut self) -> u32 {
+        let open = self.open;
+        if open > 0 {
+            // The undo log holds exactly the writes since the outermost begin.
+            self.rollback(Snapshot(0));
+            self.open = 0;
+        }
+        open
+    }
+
     /// Start or stop recording committed writes as [`Commit`]s. Off by default.
     pub fn journal_commits(&mut self, on: bool) {
         self.journaling = on;

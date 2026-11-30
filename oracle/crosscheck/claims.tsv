@@ -1,0 +1,29 @@
+# The Rust edges each create-admission claim rests on, in Charon's spelling.
+# row = the row number in oracle/charon/reconcile-create-admission.md; R = docs/deferred-bugs.md §6.
+# kind: call (resolved call), dispatch (call through a trait method), ref (a reference to an item
+# inside the caller's body, not a call). A claim with several lines needs every line (a chain).
+# Nothing here decides a verdict; crosscheck.py asks each witness for each line.
+#row	R	kind	caller	callee	note
+1	-	call	op_contracts::work_packages::admission::admit_create	op_contracts::work_packages::admission::user_allowed_to_add	registration row: NotComparable by level; same edge as row 2
+2	-	call	op_contracts::work_packages::admission::admit_create	op_contracts::work_packages::admission::user_allowed_to_add	validate invokes user_allowed_to_add
+3	-	call	op_services::work_packages::create::{CreateWorkPackageService<'a, U>[TraitClause0, TraitClause1]}::call	op_services::work_packages::create::{CreateWorkPackageService<'a, U>[TraitClause0, TraitClause1]}::admit	call -> admit
+3	-	call	op_services::work_packages::create::{CreateWorkPackageService<'a, U>[TraitClause0, TraitClause1]}::admit	op_contracts::work_packages::admission::admit_create	admit -> admit_create
+4	R5	ref	op_contracts::work_packages::admission::user_allowed_to_add	op_contracts::work_packages::generated_create_admission::ADD_PERMISSION	the permission is a generated constant
+5	-	dispatch	op_contracts::work_packages::admission::user_allowed_to_add	op_contracts::base::UserContext::allowed_in_project
+6	-	dispatch	op_contracts::work_packages::admission::user_allowed_to_add	op_contracts::base::UserContext::allowed_in_any_project
+7	-	dispatch	op_contracts::work_packages::admission::user_allowed_to_add	op_contracts::base::UserContext::is_admin	CharonOnly: Ruby side inspected absent
+8	R1	call	op_contracts::work_packages::admission::admit_create	op_contracts::work_packages::admission::is_writable	Ruby side not harvested
+9	-	call	op_contracts::work_packages::admission::admit_create	op_contracts::work_packages::admission::validate_has_predecessors_or_children
+10	R2	dispatch	op_services::work_packages::mutation::create	op_services::work_packages::mutation::CreationStore::create_unit_of_work	create delegates to the store
+10	R2	call	op_services::work_packages::mutation::impl_CreationStore_for_PgMutationStore::create_unit_of_work	op_services::work_packages::mutation::{PgMutationStore}::create_then	the production store
+10	R2	call	op_services::work_packages::mutation::{PgMutationStore}::create_then	op_services::work_packages::mutation::create_in	inside the transaction
+10	R2	call	op_services::work_packages::mutation::create_in	op_services::work_packages::mutation::may	project-scoped authorization
+10	R2	ref	op_services::work_packages::mutation::create_in	op_services::work_packages::mutation::ADD_WORK_PACKAGES	the permission handed to may
+11	R3	dispatch	op_services::work_packages::mutation::create_in	op_services::work_packages::mutation::CreationStore::insert_wp	the insert
+11	R3	call	op_services::work_packages::mutation::impl_CreationStore_for_PgCreateScope::create_unit_of_work	op_services::work_packages::mutation::create_in	the transactional scope runs create_in
+11	R3	call	op_services::work_packages::mutation::impl_CreationStore_for_PgCreateScope::insert_wp	sqlx_core::query_as::query_as	the SQL statement; its text (INSERT INTO work_packages) is a string literal no witness types
+12	R4	call	op_api::handlers::work_packages::create_work_package	op_api::handlers::work_packages::create_work_package_core	the axum handler
+12	R4	call	op_api::handlers::work_packages::create_work_package_core	op_services::work_packages::mutation::create	enters mutation::create
+12	R4	ref	op_api::routes::work_packages_router	op_api::handlers::work_packages::create_work_package	POST / registers the handler (a function value, not a call)
+13	-	call	op_contracts::work_packages::admission::is_writable	op_contracts::work_packages::admission::rule_for	rows 13-20: is_writable looks up the attribute's rule
+13	-	ref	op_contracts::work_packages::admission::rule_for	op_contracts::work_packages::generated_create_admission::ATTRIBUTES	rows 13-20: the lowered guards are data (ATTRIBUTES)

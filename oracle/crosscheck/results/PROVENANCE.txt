@@ -1,0 +1,12 @@
+nexgen: bf3fb33 (origin/main, 2026-11-30); store compared: oracle/charon/ at that commit
+openproject: AdaWorldAPI/openproject 2725194454c895dfab6ff2685d9688b0cba53068 (read-only)
+charon: AdaWorldAPI/charon c69e231ea8d71566d4b728e90c12efc432d11b8c, charon 0.1.297, rustc 1.100.0-nightly (923c95cdf 2026-09-16)
+ruff_charon: AdaWorldAPI/ruff 52eb6c856824ccc7d5bc044d0cdb145a223a7e4e (built with rust 1.99.0)
+rust-analyzer facts: lance-graph sag-ra-probe at lance-graph origin/main (see REV below), ra_ap_* 0.0.358 + salsa =0.28.5 pin (sag-ra-probe.salsa-pin.patch), cargo 1.100.1
+rust-analyzer CLI present: rust-analyzer 1.100.1 (20ddd01 2026-11-25) (component installed; not used for facts: SCIP/LSIF carry no call edges)
+kythe: entries only (ruff_charon kythe + crosscheck.py); no Kythe server was run (see README)
+inputs sha256: ra.graph.tsv c7c43a8721a0cef9b6182abaa2e2c16df1f7d2549b9e678fee4d69ddb76041a9 (sorted, timings excluded: a78a2715272d4282a7ae61bac9d89f9d726c08f0d86c240b64b19c63e18618f5, identical on a second run)
+inputs sha256: op_contracts.kythe.json 758a73764f86aca578de001fd215ce8756e542add5ad80a07b63cb88a8d9f578
+inputs sha256: op_services.kythe.json ef0380d3ef13aee51dcaa11c56a9203d940c5aa4d1671a0be6cd188a16588b10
+inputs sha256: op_api.kythe.json 2fb816c569cb2ec1cac4101cd3e9ca2124577f5b7188e5e243bba4b96b6ea0cf
+lance-graph REV: 27e822128

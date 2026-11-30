@@ -1,0 +1,14 @@
+row	R	ledger_verdict	charon	ra	crosscheck	kythe_consistent	join_key
+1	-	NotComparable (ruby: DSL registration of a validator; rust: no registration step; admit_create calls the function)	PRESENT	PRESENT	CORROBORATED (verdict unchanged)	yes	openproject/WorkPackage/create/registration/CreateContract.validate(:user_allowed_to_add)/declares-validator
+2	-	Agreement	PRESENT	PRESENT	CORROBORATED (verdict unchanged)	yes	openproject/WorkPackage/create/callback/CreateContract#validate/invokes:user_allowed_to_add
+3	-	Agreement	PRESENT	PRESENT	CORROBORATED (verdict unchanged)	yes	openproject/WorkPackage/create/admission/CreateWorkPackageService.call/evaluates:WorkPackages::CreateContract
+4	R5	Slag(RepresentedAsData)	ABSENT	PRESENT	EVIDENCED-by-RA (verdict and status unchanged)	yes	openproject/WorkPackage/create/admission/user_allowed_to_add/requires:add_work_packages
+5	-	Agreement	PRESENT	PRESENT	CORROBORATED (verdict unchanged)	yes	openproject/WorkPackage/create/guard/user_allowed_to_add/consults:allowed_in_project?
+6	-	Agreement	PRESENT	PRESENT	CORROBORATED (verdict unchanged)	yes	openproject/WorkPackage/create/guard/user_allowed_to_add/consults:allowed_in_any_project?
+7	-	CharonOnly	PRESENT	PRESENT	CORROBORATED (verdict unchanged)	yes	openproject/WorkPackage/create/guard/user_allowed_to_add/consults:admin?
+8	R1	Slag(RubySideNotHarvested)	PRESENT	PRESENT	CORROBORATED (verdict unchanged)	yes	openproject/WorkPackage/create/guard/admit_create/evaluates:writable?-per-submitted-attribute
+9	-	Agreement	PRESENT	PRESENT	CORROBORATED (verdict unchanged)	yes	openproject/WorkPackage/create/guard/CreateContract.attribute(:schedule_manually).block/validates:validate_has_predecessors_or_children
+10	R2	Slag(RustBodyNotStructured)	NOT_STRUCTURED	PRESENT	EVIDENCED-by-RA (verdict and status unchanged)	yes	openproject/WorkPackage/create/admission/mutation::create/checks:add_work_packages-in-project
+11	R3	Slag(RustBodyNotStructured)	NOT_STRUCTURED	PRESENT	EVIDENCED-by-RA (verdict and status unchanged)	yes	openproject/WorkPackage/create/persistence/mutation::create/inserts:work_packages
+12	R4	Slag(RustBodyNotStructured)	NOT_STRUCTURED+PRESENT	PRESENT	EVIDENCED-by-RA (verdict and status unchanged)	NO	openproject/WorkPackage/create/admission/POST /api/v3/work_packages/enters:mutation::create
+13	-	Slag(RepresentedAsData)	ABSENT+PRESENT	PRESENT	EVIDENCED-by-RA (verdict and status unchanged)	yes	openproject/WorkPackage/create/guard/WorkPackages::CreateContract.attribute(:author_id)/guard:lowered

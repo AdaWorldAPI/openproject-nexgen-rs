@@ -1,0 +1,20 @@
+# callee-signature	path	line	expression (kythe_calls_check.py --corpus nexgen)
+op_contracts::work_packages::admission::user_allowed_to_add	crates/op-contracts/src/work_packages/admission.rs	333	user_allowed_to_add
+op_contracts::work_packages::admission::user_allowed_to_add	crates/op-contracts/src/work_packages/admission.rs	333	user_allowed_to_add
+op_services::work_packages::create::{CreateWorkPackageService<'a, U>[TraitClause0, TraitClause1]}::admit	crates/op-services/src/work_packages/create.rs	123	admit
+op_contracts::work_packages::admission::admit_create	crates/op-services/src/work_packages/create.rs	108	admit_create
+op_contracts::base::UserContext::allowed_in_project	crates/op-contracts/src/work_packages/admission.rs	261	allowed_in_project
+op_contracts::base::UserContext::allowed_in_any_project	crates/op-contracts/src/work_packages/admission.rs	262	allowed_in_any_project
+op_contracts::base::UserContext::is_admin	crates/op-contracts/src/work_packages/admission.rs	257	is_admin
+op_contracts::work_packages::admission::is_writable	crates/op-contracts/src/work_packages/admission.rs	349	is_writable
+op_contracts::work_packages::admission::validate_has_predecessors_or_children	crates/op-contracts/src/work_packages/admission.rs	339	validate_has_predecessors_or_children
+op_services::work_packages::mutation::CreationStore::create_unit_of_work	crates/op-services/src/work_packages/mutation.rs	499	create_unit_of_work
+op_services::work_packages::mutation::{PgMutationStore}::create_then	crates/op-services/src/work_packages/mutation.rs	1094	create_then
+op_services::work_packages::mutation::create_in	crates/op-services/src/work_packages/mutation.rs	1116	create_in
+op_services::work_packages::mutation::may	crates/op-services/src/work_packages/mutation.rs	530	may
+op_services::work_packages::mutation::CreationStore::insert_wp	crates/op-services/src/work_packages/mutation.rs	650	insert_wp
+op_services::work_packages::mutation::create_in	crates/op-services/src/work_packages/mutation.rs	2408	create_in
+sqlx_core::query_as::query_as	crates/op-services/src/work_packages/mutation.rs	2361	sqlx::query_as::<_, WorkPackageRow>
+op_api::handlers::work_packages::create_work_package_core	crates/op-api/src/handlers/work_packages.rs	125	create_work_package_core
+op_services::work_packages::mutation::create	crates/op-api/src/handlers/work_packages.rs	194	mutation::create
+op_contracts::work_packages::admission::rule_for	crates/op-contracts/src/work_packages/admission.rs	210	rule_for
