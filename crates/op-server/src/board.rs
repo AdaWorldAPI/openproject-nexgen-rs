@@ -452,7 +452,8 @@ pub async fn board_page(State(state): State<Arc<AppState>>) -> Html<String> {
     );
     let fragment = render_board(&statuses, &wps, &projects);
 
-    Html(page_shell(
+    Html(page_shell_at(
+        "/",
         "OpenProject RS — Board",
         &format!("{header}<main>{fragment}</main>"),
     ))
@@ -704,7 +705,8 @@ pub async fn work_package_detail(
     );
 
     let toolbar = detail_toolbar(&format!("/work_packages/{id}/edit"));
-    Html(page_shell(
+    Html(page_shell_at(
+        "/",
         &format!("Work package #{id} — {}", esc(&wp.subject)),
         &format!("{toolbar}<main>{fragment}</main>"),
     ))
@@ -1119,7 +1121,8 @@ async fn edit_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> R
     let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
 
     let fragment = render_wp_edit(&wp, &statuses, &types, &priorities, &users, &token);
-    let mut resp = Html(page_shell(
+    let mut resp = Html(page_shell_at(
+        "/",
         &format!("Edit work package #{id}"),
         &format!("{BREADCRUMB}<main>{fragment}</main>"),
     ))
@@ -1526,7 +1529,8 @@ pub async fn project_index(State(state): State<Arc<AppState>>) -> Html<String> {
 
     let fragment = render_project_index(&projects);
 
-    Html(page_shell(
+    Html(page_shell_at(
+        "/projects",
         "Projects",
         &format!("{BREADCRUMB}<main>{fragment}</main>"),
     ))
@@ -1644,7 +1648,8 @@ pub async fn project_detail(
         .ok()
         .flatten()
     else {
-        return Html(page_shell(
+        return Html(page_shell_at(
+            "/projects",
             "Project not found",
             &format!("<main><p class=\"empty\">Project #{id} not found.</p></main>"),
         ));
@@ -1666,7 +1671,8 @@ pub async fn project_detail(
     }
 
     let toolbar = detail_toolbar(&format!("/projects/{id}/edit"));
-    Html(page_shell(
+    Html(page_shell_at(
+        "/projects",
         &format!("Project — {}", esc(&row.name)),
         &format!("{toolbar}<main>{fragment}</main>"),
     ))
@@ -1870,7 +1876,8 @@ pub async fn project_edit_form(
     let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
 
     let fragment = render_project_edit(&row, &token);
-    let mut resp = Html(page_shell(
+    let mut resp = Html(page_shell_at(
+        "/projects",
         &format!("Edit project #{id}"),
         &format!("{BREADCRUMB}<main>{fragment}</main>"),
     ))
@@ -2062,17 +2069,24 @@ fn parse_project_update(form: &HashMap<String, String>) -> UpdateProjectDto {
 /// top of the `html_list_view` spine markup (`.ogar-list`, `table.list`,
 /// `tr.group`, `.progress`).
 fn page_shell(title: &str, body_html: &str) -> String {
-    page_shell_with(title, body_html, &layout::default_region_mask())
+    page_shell_at("", title, body_html)
+}
+
+/// [`page_shell`] for the page at `current`, whose side-menu entry is marked
+/// `aria-current="page"` ([`layout::left_menu_html_at`]).
+fn page_shell_at(current: &str, title: &str, body_html: &str) -> String {
+    page_shell_with_at(current, title, body_html, &layout::default_region_mask())
 }
 
 /// Theme rules on top of the shared `a2ui-layout` grid. Pages use
 /// [`LayoutMode::MainWide`] (210px nav | center | 70px quick menu; at 1920px
 /// the center is 2 x 820). The shared grid only covers widths that fit the
 /// chrome; below that a wrap breakpoint is the theme's job (`Budget::for_viewport`
-/// docs): at 640px and below the side menu is hidden and the center is the
-/// only column, the top bar carrying the same live links ([`nav::menu`]). A
-/// page without the side menu would otherwise put its center into the 210px
-/// slot, so its grid drops that column.
+/// docs): at 640px and below the body is one block, as zammad-rs's
+/// `.a2-body.mode-main-wide{display:block}`: the side menu stacks above the
+/// center as a wrapping row of its links, so every page stays reachable on a
+/// phone, and only the right rail is hidden. A page without the side menu would
+/// otherwise put its center into the 210px slot, so its grid drops that column.
 fn body_grid_css(regions: &WideFieldMask) -> String {
     let mut css = String::new();
     if !layout::region_on(regions, "left_menu") {
@@ -2082,8 +2096,10 @@ fn body_grid_css(regions: &WideFieldMask) -> String {
         ));
     }
     css.push_str(
-        "  @media (max-width: 640px) { .a2-body, .a2-body.mode-main-wide { grid-template-columns: minmax(0, 1fr); } \
-         aside.sidemenu-region { display: none; } nav.topnav { flex-wrap: wrap; } }\n",
+        "  @media (max-width: 640px) { .a2-body, .a2-body.mode-main-wide { display: block; } \
+         aside.sidemenu-region { min-height: 0; padding: 0.25rem 0; } aside.sidemenu-region.rightmenu { display: none; } \
+         .sidemenu-primary { display: flex; flex-wrap: wrap; } .sidemenu-primary a { padding: 0.4rem 0.75rem; } \
+         nav.topnav { flex-wrap: wrap; } }\n",
     );
     css
 }
@@ -2095,6 +2111,15 @@ fn body_grid_css(regions: &WideFieldMask) -> String {
 /// vocabulary: op `header` = `TopBar`, `left_menu` = `LeftNav`, `main` =
 /// `Center`, `right_menu` = `RightPanel`, `footer` = `BottomBar`.
 fn page_shell_with(title: &str, body_html: &str, regions: &WideFieldMask) -> String {
+    page_shell_with_at("", title, body_html, regions)
+}
+
+fn page_shell_with_at(
+    current: &str,
+    title: &str,
+    body_html: &str,
+    regions: &WideFieldMask,
+) -> String {
     let header_region = if layout::region_on(regions, "header") {
         format!(
             "<nav class=\"{} topnav\">{}{}</nav>",
@@ -2109,7 +2134,7 @@ fn page_shell_with(title: &str, body_html: &str, regions: &WideFieldMask) -> Str
         format!(
             "<aside class=\"{} sidemenu-region\">{}</aside>",
             Region::LeftNav.marker(),
-            layout::left_menu_html()
+            layout::left_menu_html_at(current)
         )
     } else {
         String::new()
@@ -2239,6 +2264,7 @@ fn page_shell_with(title: &str, body_html: &str, regions: &WideFieldMask) -> Str
   .sidemenu ul {{ list-style: none; margin: 0; padding: 0; }}
   .sidemenu-primary a {{ display: block; padding: 0.5rem 1.25rem; color: var(--brand-side-fg); font-weight: 600; }}
   .sidemenu-primary a:hover {{ background: var(--brand-side-hover); text-decoration: none; }}
+  .sidemenu-primary a[aria-current="page"] {{ background: var(--brand-side-hover); box-shadow: inset 3px 0 0 var(--brand-accent); }}
   .sidemenu-soon-label {{ padding: 0.75rem 1.25rem 0.25rem; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--brand-side-fg); opacity: 0.6; }}
   .sidemenu-soon li span {{ display: block; padding: 0.35rem 1.25rem; color: var(--brand-side-fg); opacity: 0.45; font-size: 0.85rem; cursor: not-allowed; }}
   footer.page-footer {{ padding: 0.75rem 1.5rem; background: var(--brand-side-bg); color: var(--brand-side-fg); opacity: 0.9; font-size: 0.75rem; }}
@@ -2388,15 +2414,36 @@ mod tests {
         );
     }
 
-    /// At phone width the side menu is hidden and the center is the only
-    /// column; the rule comes after `ZONES_CSS` so it overrides the shared grid.
+    /// At phone width the body is one block: the side menu stacks above the
+    /// center instead of being hidden (zammad-rs's rule), only the right rail
+    /// is hidden, and the rule comes after `ZONES_CSS` so it overrides the
+    /// shared grid.
     #[test]
-    fn a_phone_width_page_is_one_column_and_the_override_follows_the_shared_grid() {
+    fn a_phone_width_page_stacks_the_side_menu_and_the_override_follows_the_shared_grid() {
         let html = page_shell("t", "<p>x</p>");
-        let phone = "@media (max-width: 640px) { .a2-body, .a2-body.mode-main-wide { grid-template-columns: minmax(0, 1fr); } aside.sidemenu-region { display: none; } nav.topnav { flex-wrap: wrap; } }";
-        assert!(html.contains(phone), "{html}");
+        let at = html
+            .find("@media (max-width: 640px) { .a2-body")
+            .expect("phone rule present");
+        let phone = &html[at..at + html[at..].find("}\n").expect("rule ends") + 1];
+        assert!(
+            phone.contains(".a2-body, .a2-body.mode-main-wide { display: block; }"),
+            "{phone}"
+        );
+        assert!(
+            phone.contains("aside.sidemenu-region.rightmenu { display: none; }"),
+            "{phone}"
+        );
+        // The side menu itself is never hidden at phone width.
+        assert!(
+            !phone.contains("aside.sidemenu-region { display: none"),
+            "{phone}"
+        );
+        assert!(
+            !phone.contains("aside.sidemenu-region{display:none"),
+            "{phone}"
+        );
         let zones = html.find(ZONES_CSS).expect("shared grid present");
-        let ours = html.find(phone).expect("phone rule present");
+        let ours = at;
         assert!(
             ours > zones,
             "the override must come after the shared grid to win"

@@ -565,6 +565,23 @@ mod tests {
         assert!(body.contains("On hold"), "{body}");
     }
 
+    /// Every page marks its own side-menu entry, a detail page its list's.
+    #[tokio::test]
+    async fn desk_pages_mark_their_side_menu_entry() {
+        let (status, body) = get("/statuses/6").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("<a href=\"/statuses\" aria-current=\"page\">"),
+            "{body}"
+        );
+        assert_eq!(body.matches("aria-current=\"page\">").count(), 1, "{body}");
+        let (_, body) = get("/time_entries").await;
+        assert!(
+            body.contains("<a href=\"/time_entries\" aria-current=\"page\">"),
+            "{body}"
+        );
+    }
+
     /// Users follow Principal's default scope: the deleted user (frank, id 7,
     /// status 5) is neither listed nor reachable, the locked one (erin) is.
     /// Status is shown by its label, not its integer.
