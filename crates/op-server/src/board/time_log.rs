@@ -221,6 +221,14 @@ impl Submitted {
 /// not `1.`, `1.e5`). `None` when the text is not a number of hours, and for a value Ruby reads
 /// as infinite (`1e400`), which the port refuses.
 pub(super) fn to_hours(text: &str) -> Option<f64> {
+    // Every branch below can overflow to infinity on a long digit string ("9" repeated
+    // 400 times); an infinite value would make every `SUM(hours)` over the entry infinite.
+    // Ruby carries Infinity on; the port refuses it as invalid, whichever branch read it.
+    to_hours_any(text).filter(|h| h.is_finite())
+}
+
+/// [`to_hours`] before the finiteness check.
+fn to_hours_any(text: &str) -> Option<f64> {
     let s = text.trim();
     let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
     let lead = |t: &str| -> usize { t.bytes().take_while(u8::is_ascii_digit).count() };

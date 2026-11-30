@@ -9948,6 +9948,18 @@ mod write_path_tests {
         ] {
             assert_eq!(h(text), want, "{text:?}");
         }
+        // A long digit string overflows in every branch, not only the float fallback.
+        let long = "9".repeat(400);
+        for text in [
+            long.clone(),
+            format!("{long}.5"),
+            format!("{long}h"),
+            format!("{long}:30"),
+            format!("{long}h 30m"),
+            format!("{long}min"),
+        ] {
+            assert_eq!(h(&text), None, "{} digits: {}", long.len(), &text[400..]);
+        }
     }
 
     // ── duplicate ────────────────────────────────────────────────────
