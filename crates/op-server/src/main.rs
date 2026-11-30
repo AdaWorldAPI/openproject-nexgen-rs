@@ -364,6 +364,14 @@ fn build_router_with(
         )
         .route("/work_packages/:id", get(board::work_package_detail))
         .route(
+            "/work_packages/:id/activity",
+            get(board::wp_tabs::work_package_activity),
+        )
+        .route(
+            "/work_packages/:id/relations",
+            get(board::wp_tabs::work_package_relations),
+        )
+        .route(
             "/work_packages/:id/delete",
             get(board::work_package_delete_form).post(board::work_package_delete),
         )

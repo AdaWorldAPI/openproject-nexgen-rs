@@ -38,6 +38,7 @@ use op_db::{
 use crate::health::AppState;
 
 pub mod desk_views;
+pub mod wp_tabs;
 use crate::layout;
 use crate::nav;
 use crate::signin::Who;
@@ -1016,7 +1017,10 @@ pub async fn work_package_detail(
         Html(page_shell_at(
             "/",
             &format!("Work package #{id} — {}", esc(&wp.subject)),
-            &format!("{toolbar}<main>{fragment}</main>"),
+            &format!(
+                "{toolbar}<main>{}{fragment}</main>",
+                wp_tabs::tab_bar(id, wp_tabs::Tab::Overview)
+            ),
         ))
         .into_response(),
     )
