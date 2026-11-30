@@ -818,7 +818,7 @@ async fn tab_page(
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
     let toolbar = wp_detail_toolbar(&PgWpStore { pool: pool.clone() }, &ctx, id).await;
-    private_no_store(
+    let resp = private_no_store(
         Html(page_shell_at(
             "/",
             &format!(
@@ -827,13 +827,16 @@ async fn tab_page(
                 tab.label()
             ),
             &format!(
-                "{toolbar}<main><h2>#{id} {}</h2>{}{body}</main>",
+                "{}<main><h2>#{id} {}</h2>{}{body}</main>",
+                toolbar.html,
                 esc(&wp.subject),
                 tab_bar(id, tab)
             ),
         ))
         .into_response(),
-    )
+    );
+    // The toolbar carries the watch form: set the cookie its token is bound to.
+    super::with_form_cookie(resp, toolbar.fresh_cookie.as_deref(), ctx.secure_cookie)
 }
 
 #[cfg(test)]

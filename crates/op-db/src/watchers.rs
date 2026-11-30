@@ -332,7 +332,16 @@ impl Repository<WatcherRow, CreateWatcherDto, UpdateWatcherDto> for WatcherRepos
         .bind(dto.watchable_id)
         .bind(dto.user_id)
         .fetch_one(&self.pool)
-        .await?;
+        .await
+        .map_err(|e| match &e {
+            // Two concurrent watches both pass the `is_watching` check above (the table has no
+            // unique index in the migrations); a unique violation, where one exists, is the
+            // same "already watching" answer.
+            sqlx::Error::Database(db) if db.code().as_deref() == Some("23505") => {
+                RepositoryError::Conflict("User is already watching this entity".to_string())
+            }
+            _ => RepositoryError::from(e),
+        })?;
 
         Ok(row)
     }
