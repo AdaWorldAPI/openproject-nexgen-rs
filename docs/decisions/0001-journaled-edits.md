@@ -25,7 +25,7 @@ without the user choosing a priority, but it writes data nobody entered and that
 writes. Revisit if such rows turn up in a deployed database (`SELECT count(*) FROM work_packages
 WHERE priority_id IS NULL`).
 
-## 2. Edits by the anonymous demo caller
+## 2. Edits and deletes by the anonymous demo caller
 
 **OpenProject.** An anonymous edit, where the Anonymous role is granted `edit_work_packages`, is
 journaled as the `AnonymousUser` row (`users.type = 'AnonymousUser'`).
@@ -36,6 +36,12 @@ decision the demo posture (`OP_ALLOW_ANONYMOUS`) applied such edits without any 
 **Decision (deliberate divergence).** The anonymous caller may not edit, demo posture or not
 (HTTP 401, nothing written). Viewing is unchanged. An edit the history cannot attribute is worse
 than no edit in a demo.
+
+The same holds for deleting (added 2026-11-30, when the pages gained a delete button): the
+anonymous caller may not delete, demo posture or not. OpenProject records the deletion as the
+`AnonymousUser`'s act; here no one could be named, so a deletion would leave no trace of who made
+it. The JSON API never accepted an anonymous mutation; the refusal now sits in
+`mutation::authorize_delete`, next to the one in `authorize_edit`, so pages and API share it.
 
 **Revisit when** `users.type` (and the `AnonymousUser`, `SystemUser` and `DeletedUser` rows) is
 ported: then journal anonymous edits as OpenProject does and drop this refusal.
