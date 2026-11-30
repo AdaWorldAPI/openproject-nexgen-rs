@@ -232,6 +232,15 @@ pub trait WpStore {
         allow_anonymous: bool,
     ) -> Result<Principal, StoreError>;
     async fn edit_options(&self) -> EditOptions;
+    /// Whether the person with this `users.login` watches work package `id`
+    /// (`WatcherRepository::is_watching`, the lookup `GET /api/v3/work_packages/:id/watching`
+    /// answers from). An unknown login watches nothing.
+    async fn is_watching(&self, login: &str, id: i64) -> Result<bool, StoreError>;
+    /// Start or stop that person's watching, idempotently: watching twice and unwatching
+    /// when not watching both succeed and change nothing (OpenProject `add_watcher` /
+    /// `remove_watcher`, `lib_static/open_project/acts/watchable.rb:129-141`). The same
+    /// `WatcherRepository` calls `POST`/`DELETE /api/v3/work_packages/:id/watch` make.
+    async fn set_watching(&self, login: &str, id: i64, watching: bool) -> Result<(), StoreError>;
     /// Where the caller may add work packages, for the global list's "New" tool: see [`AddGrants`].
     /// At most two queries however many projects there are.
     async fn add_grants(
@@ -342,6 +351,48 @@ impl WpStore for PgWpStore {
             .await
             .map_err(store_err)?;
         Ok(AddGrants::Projects(ids))
+    }
+
+    async fn is_watching(&self, login: &str, id: i64) -> Result<bool, StoreError> {
+        let Some(user) = UserRepository::new(self.pool.clone())
+            .find_by_login(login)
+            .await
+            .map_err(store_err)?
+        else {
+            return Ok(false);
+        };
+        op_db::WatcherRepository::new(self.pool.clone())
+            .is_watching(user.id, "WorkPackage", id)
+            .await
+            .map_err(store_err)
+    }
+
+    async fn set_watching(&self, login: &str, id: i64, watching: bool) -> Result<(), StoreError> {
+        let Some(user) = UserRepository::new(self.pool.clone())
+            .find_by_login(login)
+            .await
+            .map_err(store_err)?
+        else {
+            return Err(StoreError(format!("no user has the login {login}")));
+        };
+        let repo = op_db::WatcherRepository::new(self.pool.clone());
+        if watching {
+            let dto = op_db::CreateWatcherDto {
+                watchable_type: "WorkPackage".to_owned(),
+                watchable_id: id,
+                user_id: user.id,
+            };
+            match repo.create(dto).await {
+                // Already watching: the JSON API treats it as success too.
+                Ok(_) | Err(op_db::RepositoryError::Conflict(_)) => Ok(()),
+                Err(e) => Err(store_err(e)),
+            }
+        } else {
+            repo.delete_by_user_and_watchable(user.id, "WorkPackage", id)
+                .await
+                .map(|_| ())
+                .map_err(store_err)
+        }
     }
 
     async fn edit_options(&self) -> EditOptions {
