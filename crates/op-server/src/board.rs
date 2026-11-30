@@ -639,13 +639,52 @@ fn sort_order(query: &HashMap<String, String>, column: &str) -> Option<bool> {
     }
 }
 
-/// Sorts `items` by the case-folded `key`, ascending or descending, keeping
-/// equal keys in their incoming order.
+/// Sorts `items` by the lower-cased `key`, ascending or descending, keeping
+/// equal keys in their incoming order in both directions.
 fn sort_by_text<T>(items: &mut [T], ascending: bool, key: impl Fn(&T) -> String) {
-    items.sort_by_cached_key(|i| key(i).to_lowercase());
-    if !ascending {
-        items.reverse();
+    if ascending {
+        items.sort_by_cached_key(|i| key(i).to_lowercase());
+    } else {
+        items.sort_by_cached_key(|i| std::cmp::Reverse(key(i).to_lowercase()));
     }
+}
+
+/// The detail toolbar for work package `id`: an Edit link only when the edit
+/// handlers would accept this caller (the same `authorize_update` they run).
+/// A store fault hides the link and is logged; the page still renders.
+async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -> String {
+    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    let may_edit = match mutation::authorize_update(&PageStore(store), &caller, id).await {
+        Ok(_) => true,
+        Err(MutationError::Store(e)) => {
+            tracing::warn!(work_package = id, error = %e, "detail page: edit permission not checked");
+            false
+        }
+        Err(_) => false,
+    };
+    let edit_href = format!("/work_packages/{id}/edit");
+    detail_toolbar(may_edit.then_some(edit_href.as_str()))
+}
+
+/// The detail toolbar for a project: an Edit link only when the edit handlers
+/// would accept this caller (the same principal and permission check). A store
+/// fault hides the link and is logged; the page still renders.
+async fn project_detail_toolbar(
+    pool: &sqlx::PgPool,
+    ctx: &WriteCtx<'_>,
+    row: &ProjectRow,
+) -> String {
+    let may_edit = match write_guard::load_principal(pool, ctx.who, row.id, ctx.allow_anonymous)
+        .await
+    {
+        Ok(principal) => write_guard::may(&principal, row.active, EDIT_PROJECT),
+        Err(e) => {
+            tracing::warn!(project = row.id, error = %e.0, "detail page: edit permission not checked");
+            false
+        }
+    };
+    let edit_href = format!("/projects/{}/edit", row.id);
+    detail_toolbar(may_edit.then_some(edit_href.as_str()))
 }
 
 // ── Work package detail ──────────────────────────────────────────────
@@ -744,13 +783,7 @@ pub async fn work_package_detail(
 
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
-    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
-    let may_edit =
-        mutation::authorize_update(&PageStore(&PgWpStore { pool: pool.clone() }), &caller, id)
-            .await
-            .is_ok();
-    let edit_href = format!("/work_packages/{id}/edit");
-    let toolbar = detail_toolbar(may_edit.then_some(edit_href.as_str()));
+    let toolbar = wp_detail_toolbar(&PgWpStore { pool: pool.clone() }, &ctx, id).await;
     Html(page_shell_at(
         "/",
         &format!("Work package #{id} — {}", esc(&wp.subject)),
@@ -1121,6 +1154,10 @@ fn lookup<T, E: std::fmt::Display>(
     }
 }
 
+/// The answer to a signed-out edit attempt, for work packages and projects alike.
+const SIGN_IN_TO_EDIT: &str =
+    "Editing needs a signed-in user. Sign in, or ask the administrator to configure sign-in.";
+
 /// The page answer to a work-package mutation the boundary refused or could not perform.
 ///
 /// Authorization is decided by `op_services::work_packages::mutation` (the same decision the JSON
@@ -1128,9 +1165,7 @@ fn lookup<T, E: std::fmt::Display>(
 /// fault 500 without the database error echoed. Nothing else reaches a page from the boundary.
 fn mutation_error_page(e: MutationError, id: i64) -> Response {
     match e {
-        MutationError::Unauthenticated => forbidden(
-            "Editing needs a signed-in user. Sign in, or ask the administrator to configure sign-in.",
-        ),
+        MutationError::Unauthenticated => forbidden(SIGN_IN_TO_EDIT),
         MutationError::Forbidden => forbidden("You are not allowed to edit this work package."),
         MutationError::NotFound => status_page(
             StatusCode::NOT_FOUND,
@@ -1731,11 +1766,7 @@ pub async fn project_detail(
 
     let who = who.map(|Extension(w)| w);
     let ctx = WriteCtx::from_request(who.as_ref(), &headers);
-    let may_edit = authorize_project(&pool, &ctx, &row, EDIT_PROJECT)
-        .await
-        .is_ok();
-    let edit_href = format!("/projects/{id}/edit");
-    let toolbar = detail_toolbar(may_edit.then_some(edit_href.as_str()));
+    let toolbar = project_detail_toolbar(&pool, &ctx, &row).await;
     Html(page_shell_at(
         "/projects",
         &format!("Project — {}", esc(&row.name)),
@@ -1976,6 +2007,8 @@ async fn authorize_project(
             .map_err(|e: StoreError| internal_error(e))?;
     if write_guard::may(&principal, project.active, permission) {
         Ok(())
+    } else if matches!(principal, Principal::Anonymous { allowed: false }) {
+        Err(forbidden(SIGN_IN_TO_EDIT))
     } else {
         Err(forbidden("You are not allowed to edit this project."))
     }
@@ -2651,6 +2684,17 @@ mod tests {
         assert_eq!(sort_order(&q("subject:sideways"), "subject"), None);
         assert_eq!(sort_order(&q("subject"), "subject"), None);
         assert_eq!(sort_order(&HashMap::new(), "subject"), None);
+    }
+
+    /// Equal keys keep their incoming order in both directions.
+    #[test]
+    fn a_text_sort_keeps_ties_in_order_both_ways() {
+        let mut items = vec![(1, "b"), (2, "A"), (3, "a"), (4, "c")];
+        sort_by_text(&mut items, true, |i| i.1.to_string());
+        assert_eq!(items.iter().map(|i| i.0).collect::<Vec<_>>(), [2, 3, 1, 4]);
+        let mut items = vec![(1, "b"), (2, "A"), (3, "a"), (4, "c")];
+        sort_by_text(&mut items, false, |i| i.1.to_string());
+        assert_eq!(items.iter().map(|i| i.0).collect::<Vec<_>>(), [4, 1, 2, 3]);
     }
 
     /// The Edit link is shown only when the caller may edit; otherwise the
@@ -3977,6 +4021,38 @@ mod write_path_tests {
         assert!(
             allowed > 0 && refused_n > 0 && not_found > 0,
             "{allowed}/{refused_n}/{not_found}"
+        );
+    }
+
+    /// The detail page's Edit link follows the edit form's own decision for
+    /// every kind of caller: shown exactly when `edit_form_core` answers 200.
+    #[tokio::test]
+    async fn the_detail_page_shows_edit_exactly_when_the_edit_form_opens() {
+        let alice = alice();
+        let none = HeaderMap::new();
+        let member = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        let elsewhere = Fake::new().member_of(OTHER_PROJECT, &[EDIT_WORK_PACKAGES]);
+        let mut broken = Fake::new().member_of(PROJECT, &[EDIT_WORK_PACKAGES]);
+        broken.wp = Err(StoreError("connection reset".into()));
+        let cases: [(&str, &Fake, Option<&Who>, bool); 4] = [
+            ("member with edit", &member, Some(&alice), true),
+            ("member of another project", &elsewhere, Some(&alice), false),
+            ("signed out", &member, None, false),
+            ("store fault", &broken, Some(&alice), false),
+        ];
+        let mut shown_any = false;
+        for (label, store, who, expect) in cases {
+            let cx = ctx(who, &none, false);
+            let form_opens = edit_form_core(store, 101, &cx).await.status() == StatusCode::OK;
+            let toolbar = wp_detail_toolbar(store, &cx, 101).await;
+            let shown = toolbar.contains("href=\"/work_packages/101/edit\"");
+            assert_eq!(shown, expect, "{label}: {toolbar}");
+            assert_eq!(shown, form_opens, "{label}: link and form disagree");
+            shown_any |= shown;
+        }
+        assert!(
+            shown_any,
+            "the link is shown for someone, or this proves nothing"
         );
     }
 }
