@@ -2140,6 +2140,25 @@ struct WpListNames<'a> {
     projects: &'a [ProjectRow],
 }
 
+/// Every row of a paged `find_all`, page by page until a short page: a lookup
+/// cut at one page would show ids or misread statuses past it.
+async fn all_pages<T, F, Fut, E>(fetch: F) -> Result<Vec<T>, E>
+where
+    F: Fn(i64, i64) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<T>, E>>,
+{
+    const PAGE: i64 = 500;
+    let mut out = Vec::new();
+    loop {
+        let page = fetch(PAGE, out.len() as i64).await?;
+        let got = page.len();
+        out.extend(page);
+        if (got as i64) < PAGE {
+            return Ok(out);
+        }
+    }
+}
+
 /// Fetch the lookup tables a work-package list needs. A database error is the
 /// ready-to-send 500 page (never read as an empty list).
 #[expect(
@@ -2149,20 +2168,20 @@ struct WpListNames<'a> {
 async fn wp_list_names(
     pool: &sqlx::PgPool,
 ) -> Result<(Vec<StatusRow>, Vec<TypeRow>, Vec<UserRow>, Vec<ProjectRow>), Response> {
-    let statuses = StatusRepository::new(pool.clone())
-        .find_all(200, 0)
+    let statuses_repo = StatusRepository::new(pool.clone());
+    let statuses = all_pages(|l, o| statuses_repo.find_all(l, o))
         .await
         .map_err(internal_error)?;
-    let types = TypeRepository::new(pool.clone())
-        .find_all(200, 0)
+    let types_repo = TypeRepository::new(pool.clone());
+    let types = all_pages(|l, o| types_repo.find_all(l, o))
         .await
         .map_err(internal_error)?;
-    let users = UserRepository::new(pool.clone())
-        .find_all(500, 0)
+    let users_repo = UserRepository::new(pool.clone());
+    let users = all_pages(|l, o| users_repo.find_all(l, o))
         .await
         .map_err(internal_error)?;
-    let projects = ProjectRepository::new(pool.clone())
-        .find_all(200, 0)
+    let projects_repo = ProjectRepository::new(pool.clone());
+    let projects = all_pages(|l, o| projects_repo.find_all(l, o))
         .await
         .map_err(internal_error)?;
     Ok((statuses, types, users, projects))
@@ -2182,27 +2201,24 @@ pub async fn work_package_list(
         Err(resp) => return resp,
     };
 
-    // No repository method lists every work package, so read each open
-    // status's packages (the closed ones are never fetched).
-    let repo = op_db::WorkPackageRepository::new(pool.clone());
-    let mut wps = Vec::new();
-    for status in statuses.iter().filter(|s| !s.is_closed) {
-        match repo
-            .find_by_status(status.id, op_db::repository::Pagination::new(500, 0))
-            .await
-        {
-            Ok(page) => wps.extend(page.items),
-            Err(e) => return internal_error(e),
-        }
-    }
-
+    let page = match op_db::WorkPackageRepository::new(pool.clone())
+        .find_open(None, op_db::repository::Pagination::new(LIST_LIMIT, 0))
+        .await
+    {
+        Ok(page) => page,
+        Err(e) => return internal_error(e),
+    };
     let names = WpListNames {
         statuses: &statuses,
         types: &types,
         users: &users,
         projects: &projects,
     };
-    let fragment = render_wp_list(&wps, &names, true, sort_order(&query, "subject"));
+    let fragment = format!(
+        "{}{}",
+        render_wp_list(&page.items, &names, true, sort_order(&query, "subject")),
+        truncation_note(page.items.len(), page.total)
+    );
     Html(page_shell_at(
         "/work_packages",
         "Work packages",
@@ -2232,11 +2248,11 @@ pub async fn project_work_package_list(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let wps = match op_db::WorkPackageRepository::new(pool.clone())
-        .find_by_project(id, op_db::repository::Pagination::new(500, 0))
+    let page = match op_db::WorkPackageRepository::new(pool.clone())
+        .find_open(Some(id), op_db::repository::Pagination::new(LIST_LIMIT, 0))
         .await
     {
-        Ok(page) => page.items,
+        Ok(page) => page,
         Err(e) => return internal_error(e),
     };
 
@@ -2246,7 +2262,11 @@ pub async fn project_work_package_list(
         users: &users,
         projects: &projects,
     };
-    let fragment = render_wp_list(&wps, &names, false, sort_order(&query, "subject"));
+    let fragment = format!(
+        "{}{}",
+        render_wp_list(&page.items, &names, false, sort_order(&query, "subject")),
+        truncation_note(page.items.len(), page.total)
+    );
     let heading = format!(
         "<p class=\"breadcrumb\"><a href=\"/projects/{id}\">← {}</a></p>",
         esc(&project.name)
@@ -2257,6 +2277,18 @@ pub async fn project_work_package_list(
         &format!("{heading}<main>{fragment}</main>"),
     ))
     .into_response()
+}
+
+/// How many work packages one list page shows: the newest open ones.
+const LIST_LIMIT: i64 = 500;
+
+/// A visible note when a list shows fewer work packages than are open.
+fn truncation_note(shown: usize, total: i64) -> String {
+    if (shown as i64) < total {
+        format!("<p class=\"note\">Showing the newest {shown} of {total} open work packages.</p>")
+    } else {
+        String::new()
+    }
 }
 
 /// Render a work-package list fragment (pure — no DB access): only the
@@ -2327,10 +2359,17 @@ fn render_wp_list(
             status_name: status_names
                 .get(&w.status_id)
                 .map_or_else(|| format!("#{}", w.status_id), |n| (*n).to_string()),
-            assignee: w
-                .assigned_to_id
-                .and_then(|u| user_names.get(&u).cloned())
-                .unwrap_or_else(|| "—".to_string()),
+            // Unassigned is "—"; an assignee the lookup does not hold is "#id", like the
+            // other columns, so it never reads as unassigned.
+            assignee: w.assigned_to_id.map_or_else(
+                || "—".to_string(),
+                |u| {
+                    user_names
+                        .get(&u)
+                        .cloned()
+                        .unwrap_or_else(|| format!("#{u}"))
+                },
+            ),
             project: project_names
                 .get(&w.project_id)
                 .map_or_else(|| format!("#{}", w.project_id), |n| (*n).to_string()),
@@ -3582,6 +3621,22 @@ mod tests {
         assert!(!html.contains("Already finished"), "{html}");
     }
 
+    /// Unassigned shows "—"; an assignee missing from the lookup shows "#id"
+    /// and a known one their name, so a lookup gap never reads as unassigned.
+    #[test]
+    fn an_unknown_assignee_is_not_shown_as_unassigned() {
+        let mut known = work_package(101, "Known assignee", 10, 1, 0);
+        known.assigned_to_id = Some(5);
+        let mut unknown = work_package(102, "Unknown assignee", 10, 1, 0);
+        unknown.assigned_to_id = Some(999);
+        let mut nobody = work_package(103, "Nobody", 10, 1, 0);
+        nobody.assigned_to_id = None;
+        let html = render_list_for(&[known, unknown, nobody], true, None);
+        assert!(html.contains("Ada Lovelace"), "{html}");
+        assert!(html.contains("#999"), "{html}");
+        assert!(html.contains("—"), "{html}");
+    }
+
     /// Without a `?sort=` the newest id comes first.
     #[test]
     fn the_work_package_list_defaults_to_id_descending() {
@@ -3638,10 +3693,16 @@ mod tests {
         }
     }
 
-    /// The project list marks `/projects` in the side menu. The side menu has no
-    /// `/work_packages` entry (see `nav::side_menu`), so the global list's
-    /// `page_shell_at("/work_packages", …)` has no entry to mark: nothing is
-    /// marked, and exactly one entry is marked on the project list.
+    /// A list cut at its limit says so; a complete list says nothing.
+    #[test]
+    fn a_cut_list_says_how_many_are_open() {
+        assert_eq!(truncation_note(27, 27), "");
+        let note = truncation_note(500, 612);
+        assert!(note.contains("newest 500 of 612"), "{note}");
+    }
+
+    /// The project list marks `/projects` and the global list marks
+    /// `/work_packages` in the side menu, exactly one entry each.
     #[test]
     fn the_list_pages_mark_their_side_menu_entry() {
         let scoped = page_shell_at("/projects", "Work packages", "<main></main>");

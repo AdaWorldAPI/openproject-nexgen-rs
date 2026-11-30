@@ -121,6 +121,46 @@ impl WorkPackageRepository {
         Ok(PaginatedResult::new(items, total, pagination))
     }
 
+    /// Work packages whose status is not closed (OpenProject's "All open"
+    /// query), newest first, optionally in one project. The status filter is
+    /// applied in SQL, so the page is the newest `limit` open packages and
+    /// `total` counts every open package.
+    pub async fn find_open(
+        &self,
+        project_id: Option<Id>,
+        pagination: Pagination,
+    ) -> RepositoryResult<PaginatedResult<WorkPackageRow>> {
+        let items = sqlx::query_as::<_, WorkPackageRow>(
+            r#"
+            SELECT w.id, w.subject, w.description, w.project_id, w.type_id, w.status_id,
+                   w.priority_id, w.author_id, w.assigned_to_id, w.responsible_id,
+                   w.start_date, w.due_date, w.estimated_hours, w.done_ratio,
+                   w.parent_id, w.version_id, w.category_id, w.lock_version,
+                   w.created_at, w.updated_at
+            FROM work_packages w
+            JOIN statuses s ON s.id = w.status_id
+            WHERE NOT s.is_closed AND ($1::BIGINT IS NULL OR w.project_id = $1)
+            ORDER BY w.id DESC
+            LIMIT $2 OFFSET $3
+            "#,
+        )
+        .bind(project_id)
+        .bind(pagination.limit)
+        .bind(pagination.offset)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let total = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM work_packages w JOIN statuses s ON s.id = w.status_id \
+             WHERE NOT s.is_closed AND ($1::BIGINT IS NULL OR w.project_id = $1)",
+        )
+        .bind(project_id)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(PaginatedResult::new(items, total, pagination))
+    }
+
     /// Find work packages by status
     pub async fn find_by_status(
         &self,
