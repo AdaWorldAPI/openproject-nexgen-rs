@@ -2370,6 +2370,38 @@ fn wp_nav_href(scope: &WpNavScope<'_>, id: i64, sort: Option<bool>) -> String {
     format!("{}?open={id}{sort}", scope.base_href)
 }
 
+/// The navigator's sort control: newest first (the default), subject A–Z and
+/// subject Z–A, each a plain link that keeps the selection; the current one
+/// is marked `aria-current`.
+fn wp_nav_sort_control(scope: &WpNavScope<'_>, open: Option<i64>, sort: Option<bool>) -> String {
+    let open = open.map(|id| format!("open={id}"));
+    let link = |label: &str, value: Option<bool>| {
+        let mut params: Vec<String> = open.iter().cloned().collect();
+        match value {
+            Some(true) => params.push("sort=subject:asc".into()),
+            Some(false) => params.push("sort=subject:desc".into()),
+            None => {}
+        }
+        let href = if params.is_empty() {
+            scope.base_href.to_string()
+        } else {
+            format!("{}?{}", scope.base_href, params.join("&amp;"))
+        };
+        let current = if value == sort {
+            " aria-current=\"true\""
+        } else {
+            ""
+        };
+        format!("<a href=\"{href}\"{current}>{label}</a>")
+    };
+    format!(
+        "<nav class=\"wp-nav-sort\" data-wp-nav=\"sort\">Sort: {} · {} · {}</nav>",
+        link("Newest", None),
+        link("Subject A–Z", Some(true)),
+        link("Subject Z–A", Some(false))
+    )
+}
+
 /// Render the left pane (pure — no DB access): each project is a folder (📂
 /// when it holds the selected work package or is the only project listed, 📁
 /// otherwise) with its open work packages beneath, as a tree by `parent_id`.
@@ -2406,7 +2438,8 @@ fn render_wp_navigator(
     }
     sort_by_text(&mut folders, true, |f| f.1.clone());
 
-    let mut html = String::from("<ul class=\"wp-nav\" data-wp-nav=\"folders\">");
+    let mut html = wp_nav_sort_control(scope, open, sort);
+    html.push_str("<ul class=\"wp-nav\" data-wp-nav=\"folders\">");
     for (project_id, name) in &folders {
         let members: Vec<&op_db::work_packages::WorkPackageRow> = rows
             .iter()
@@ -3531,6 +3564,8 @@ fn page_shell_core(
   main {{ padding: 1.25rem; overflow-x: auto; }}
   .plane {{ padding: 1.25rem; overflow-x: auto; min-width: 0; }}
   .plane + .plane {{ border-left: 1px solid var(--brand-border); }}
+  nav.wp-nav-sort {{ font-size: 0.85rem; margin-bottom: 0.6rem; }}
+  nav.wp-nav-sort a[aria-current="true"] {{ font-weight: 700; text-decoration: none; }}
   ul.wp-nav, ul.wp-nav ul {{ list-style: none; margin: 0; padding: 0; }}
   ul.wp-nav li.wp-folder {{ margin-bottom: 0.5rem; }}
   ul.wp-nav .wp-folder-name {{ font-weight: 700; }}
@@ -3989,6 +4024,11 @@ mod tests {
     }
 
     /// The two planes of the global list for `wps`, as the handler builds them.
+    /// The navigator's folder tree, without the sort control above it.
+    fn tree_of(nav: &str) -> String {
+        nav[nav.find("data-wp-nav=\"folders\"").expect("folder tree")..].to_string()
+    }
+
     fn dual_planes(
         wps: &[op_db::work_packages::WorkPackageRow],
         scope: &WpNavScope<'_>,
@@ -4103,6 +4143,32 @@ mod tests {
         assert!(nav.contains("data-depth=\"0\""), "{nav}");
     }
 
+    /// The navigator offers the sort as links that keep the selection and mark
+    /// the current one.
+    #[test]
+    fn the_navigator_offers_the_sort_and_keeps_the_selection() {
+        let (nav, _) = dual_planes(&dual_rows(), &GLOBAL, Some(101), Some(true));
+        assert!(
+            nav.contains("<a href=\"/work_packages?open=101\">Newest</a>"),
+            "{nav}"
+        );
+        assert!(
+            nav.contains("<a href=\"/work_packages?open=101&amp;sort=subject:asc\" aria-current=\"true\">Subject A–Z</a>"),
+            "{nav}"
+        );
+        assert!(
+            nav.contains(
+                "<a href=\"/work_packages?open=101&amp;sort=subject:desc\">Subject Z–A</a>"
+            ),
+            "{nav}"
+        );
+        let (plain, _) = dual_planes(&dual_rows(), &GLOBAL, None, None);
+        assert!(
+            plain.contains("<a href=\"/work_packages\" aria-current=\"true\">Newest</a>"),
+            "{plain}"
+        );
+    }
+
     /// A parent cycle (a -> b -> a) and a self-parent neither hang nor drop or
     /// repeat a work package: each is listed exactly once.
     #[test]
@@ -4141,6 +4207,7 @@ mod tests {
     #[test]
     fn open_selects_the_row_and_shows_its_detail() {
         let (nav, preview) = dual_planes(&dual_rows(), &GLOBAL, Some(101), None);
+        let nav = tree_of(&nav);
         assert_eq!(nav.matches("aria-current=\"true\"").count(), 1, "{nav}");
         let marked = nav.find("aria-current=\"true\"").unwrap();
         assert!(
@@ -4160,6 +4227,7 @@ mod tests {
     #[test]
     fn without_open_the_right_pane_counts_work_packages_per_status() {
         let (nav, preview) = dual_planes(&dual_rows(), &GLOBAL, None, None);
+        let nav = tree_of(&nav);
         assert!(!nav.contains("aria-current"), "{nav}");
         assert!(
             preview.contains("data-wp-preview=\"overview\""),
@@ -4184,6 +4252,7 @@ mod tests {
     fn an_open_id_outside_the_list_shows_the_overview() {
         for outside in [999, 104] {
             let (nav, preview) = dual_planes(&dual_rows(), &GLOBAL, Some(outside), None);
+            let nav = tree_of(&nav);
             assert!(!nav.contains("aria-current"), "{nav}");
             assert!(
                 preview.contains("data-wp-preview=\"overview\""),
@@ -4219,6 +4288,7 @@ mod tests {
             "{desc}"
         );
         let (plain, _) = dual_planes(&rows, &GLOBAL, None, None);
+        let plain = tree_of(&plain);
         assert!(!plain.contains("sort="), "{plain}");
         let scoped = WpNavScope {
             base_href: "/projects/10/work_packages",
