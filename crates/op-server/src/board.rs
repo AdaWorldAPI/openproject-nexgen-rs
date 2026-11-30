@@ -2095,14 +2095,16 @@ fn body_grid_css(regions: &WideFieldMask) -> String {
             LayoutMode::MainWide.class()
         ));
     }
-    css.push_str(
-        "  @media (max-width: 640px) { .a2-body, .a2-body.mode-main-wide { display: block; } \
-         aside.sidemenu-region { min-height: 0; padding: 0.25rem 0; } aside.sidemenu-region.rightmenu { display: none; } \
-         .sidemenu-primary { display: flex; flex-wrap: wrap; } .sidemenu-primary a { padding: 0.4rem 0.75rem; } \
-         nav.topnav { flex-wrap: wrap; } }\n",
-    );
     css
 }
+
+/// The phone rules (see [`body_grid_css`]). Emitted after every theme rule:
+/// they override the theme's own side-menu padding and height, which have the
+/// same specificity, so they must come later to win.
+const PHONE_CSS: &str = "  @media (max-width: 640px) { .a2-body, .a2-body.mode-main-wide { display: block; } \
+     aside.sidemenu-region { min-height: 0; padding: 0.25rem 0; } aside.sidemenu-region.rightmenu { display: none; } \
+     .sidemenu-primary { display: flex; flex-wrap: wrap; } .sidemenu-primary a { padding: 0.4rem 0.75rem; } \
+     nav.topnav { flex-wrap: wrap; } }\n";
 
 /// [`page_shell`] with an explicit region mask. Layer-0 region composition:
 /// which chrome regions render is a masked ClassView (crate::layout). The
@@ -2110,6 +2112,7 @@ fn body_grid_css(regions: &WideFieldMask) -> String {
 /// footer are gated by the mask. Zones use the shared `a2ui-layout`
 /// vocabulary: op `header` = `TopBar`, `left_menu` = `LeftNav`, `main` =
 /// `Center`, `right_menu` = `RightPanel`, `footer` = `BottomBar`.
+#[cfg(test)]
 fn page_shell_with(title: &str, body_html: &str, regions: &WideFieldMask) -> String {
     page_shell_with_at("", title, body_html, regions)
 }
@@ -2268,7 +2271,7 @@ fn page_shell_with_at(
   .sidemenu-soon-label {{ padding: 0.75rem 1.25rem 0.25rem; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--brand-side-fg); opacity: 0.6; }}
   .sidemenu-soon li span {{ display: block; padding: 0.35rem 1.25rem; color: var(--brand-side-fg); opacity: 0.45; font-size: 0.85rem; cursor: not-allowed; }}
   footer.page-footer {{ padding: 0.75rem 1.5rem; background: var(--brand-side-bg); color: var(--brand-side-fg); opacity: 0.9; font-size: 0.75rem; }}
-</style>
+{phone_css}</style>
 </head>
 <body>
 <div class="a2-shell">{header}<div class="a2-body {mode}">{left_menu}<div class="{center}">{body_html}</div>{right_menu}</div>{footer}</div>
@@ -2276,6 +2279,7 @@ fn page_shell_with_at(
 </html>"#,
         zones_css = ZONES_CSS,
         body_grid = body_grid_css(regions),
+        phone_css = PHONE_CSS,
         brand_vars = crate::brand::current().css_vars(),
         mode = LayoutMode::MainWide.class(),
         center = Region::Center.marker(),
@@ -2442,6 +2446,15 @@ mod tests {
             !phone.contains("aside.sidemenu-region{display:none"),
             "{phone}"
         );
+        // The overrides must come after the theme's own side-menu rules (same
+        // specificity), or the theme's padding and min-height win on phones.
+        for theme_rule in [
+            "aside.sidemenu-region { background",
+            ".sidemenu-primary a { display: block",
+        ] {
+            let theme = html.find(theme_rule).expect("theme rule present");
+            assert!(at > theme, "the phone rule must follow `{theme_rule}`");
+        }
         let zones = html.find(ZONES_CSS).expect("shared grid present");
         let ours = at;
         assert!(
