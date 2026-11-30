@@ -16,6 +16,10 @@ which do not exist in this repository. They keep running in zammad-rs.
 
 ## Changes made here since the copy
 
+- `Store::open_transactions` and `Store::abandon_open` (op-desk's `Desk::write`
+  undoes a transaction a write left open, instead of journaling nothing from then
+  on). Not in zammad-rs.
+
 - Optimistic locking (`lock_version`) and `destroy` / `destroy!` with the
   destroy callback chain, following ActiveRecord 8.1 (`locking/optimistic.rb`,
   `persistence.rb`, `callbacks.rb`, `transactions.rb`). Not in zammad-rs.
