@@ -256,6 +256,19 @@ pub trait WpStore {
         &self,
         who: Option<&Who>,
         allow_anonymous: bool,
+    ) -> Result<AddGrants, StoreError> {
+        self.permission_grants(
+            &caller_of(who, allow_anonymous),
+            mutation::ADD_WORK_PACKAGES,
+        )
+        .await
+    }
+    /// Where the caller holds `permission` through a project membership: [`AddGrants`] for any
+    /// permission, not only `add_work_packages`. At most two queries however many projects.
+    async fn permission_grants(
+        &self,
+        caller: &Caller,
+        permission: &str,
     ) -> Result<AddGrants, StoreError>;
     /// The update as one unit of work (lookup, authorization, UPDATE and journal on one
     /// transaction): [`MutationStore::update_unit_of_work`] seen from the pages.
@@ -319,6 +332,37 @@ pub async fn load_project_active(pool: &PgPool, project_id: i64) -> Result<bool,
         .map_err(|e| StoreError(e.to_string()))
 }
 
+/// Where `caller` holds `permission`: nowhere for anyone not signed in, provisioned and active;
+/// every active project for an admin; otherwise the active projects whose membership roles grant
+/// it (`active_project_ids_with_permission`, one query).
+pub async fn load_permission_grants(
+    pool: &PgPool,
+    caller: &Caller,
+    permission: &str,
+) -> Result<AddGrants, StoreError> {
+    let Caller::Actor { login } = caller else {
+        return Ok(AddGrants::Nobody);
+    };
+    let Some(user) = UserRepository::new(pool.clone())
+        .find_by_login(login)
+        .await
+        .map_err(store_err)?
+    else {
+        return Ok(AddGrants::Nobody);
+    };
+    if !user.is_active() {
+        return Ok(AddGrants::Nobody);
+    }
+    if user.admin {
+        return Ok(AddGrants::Admin);
+    }
+    let ids = op_db::MemberRepository::new(pool.clone())
+        .active_project_ids_with_permission(user.id, permission)
+        .await
+        .map_err(store_err)?;
+    Ok(AddGrants::Projects(ids))
+}
+
 impl WpStore for PgWpStore {
     async fn find_wp(
         &self,
@@ -343,32 +387,12 @@ impl WpStore for PgWpStore {
         load_principal(&self.pool, who, project_id, allow_anonymous).await
     }
 
-    async fn add_grants(
+    async fn permission_grants(
         &self,
-        who: Option<&Who>,
-        allow_anonymous: bool,
+        caller: &Caller,
+        permission: &str,
     ) -> Result<AddGrants, StoreError> {
-        let Caller::Actor { login } = caller_of(who, allow_anonymous) else {
-            return Ok(AddGrants::Nobody);
-        };
-        let Some(user) = UserRepository::new(self.pool.clone())
-            .find_by_login(&login)
-            .await
-            .map_err(store_err)?
-        else {
-            return Ok(AddGrants::Nobody);
-        };
-        if !user.is_active() {
-            return Ok(AddGrants::Nobody);
-        }
-        if user.admin {
-            return Ok(AddGrants::Admin);
-        }
-        let ids = op_db::MemberRepository::new(self.pool.clone())
-            .active_project_ids_with_permission(user.id, mutation::ADD_WORK_PACKAGES)
-            .await
-            .map_err(store_err)?;
-        Ok(AddGrants::Projects(ids))
+        load_permission_grants(&self.pool, caller, permission).await
     }
 
     async fn is_watching(&self, login: &str, id: i64) -> Result<bool, StoreError> {
@@ -468,6 +492,25 @@ impl<S: WpStore> ParentStore for PageStore<'_, S> {
 impl ParentStore for PgMutationStore {
     async fn type_is_milestone(&self, type_id: i64) -> Result<bool, StoreError> {
         load_type_is_milestone(&self.pool, type_id).await
+    }
+}
+
+/// Where a caller holds a permission, for the checks the mutation boundary's store trait cannot
+/// answer: the Duplicate page is authorized by `copy_work_packages` in *any* project
+/// (`do_authorize(..., global: true)`, `app/controllers/concerns/accounts/authorization.rb:83-87`).
+pub trait GrantStore {
+    async fn grants_for(&self, caller: &Caller, permission: &str) -> Result<AddGrants, StoreError>;
+}
+
+impl<S: WpStore> GrantStore for PageStore<'_, S> {
+    async fn grants_for(&self, caller: &Caller, permission: &str) -> Result<AddGrants, StoreError> {
+        WpStore::permission_grants(self.0, caller, permission).await
+    }
+}
+
+impl GrantStore for PgMutationStore {
+    async fn grants_for(&self, caller: &Caller, permission: &str) -> Result<AddGrants, StoreError> {
+        load_permission_grants(&self.pool, caller, permission).await
     }
 }
 

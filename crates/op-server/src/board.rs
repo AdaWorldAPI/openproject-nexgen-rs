@@ -31,8 +31,10 @@ use lance_graph_contract::class_view::WideFieldMask;
 
 use op_db::repository::Repository;
 use op_db::{
-    PriorityRepository, PriorityRow, ProjectRepository, ProjectRow, StatusRepository, StatusRow,
+    relation_type, CategoryRepository, CreateRelationDto, MemberRepository, PriorityRepository,
+    PriorityRow, ProjectRepository, ProjectRow, RelationRepository, StatusRepository, StatusRow,
     TypeRepository, TypeRow, UpdateProjectDto, UpdateWorkPackageDto, UserRepository, UserRow,
+    VersionRepository,
 };
 
 use crate::health::AppState;
@@ -44,8 +46,8 @@ use crate::nav;
 use crate::signin::Who;
 use crate::viewfilter;
 use crate::write_guard::{
-    self, actor_key, EditOptions, PageStore, ParentStore, PgWpStore, Principal, StoreError,
-    WpStore, CSRF_FIELD, EDIT_PROJECT,
+    self, actor_key, EditOptions, GrantStore, PageStore, ParentStore, PgWpStore, Principal,
+    StoreError, WpStore, CSRF_FIELD, EDIT_PROJECT,
 };
 use op_services::work_packages::mutation::{
     self, CreationStore, DeleteStore, MutationError, PgMutationStore, ADD_WORK_PACKAGES,
@@ -709,6 +711,7 @@ fn sort_by_text<T>(items: &mut [T], ascending: bool, key: impl Fn(&T) -> String)
 /// A store fault hides the link and is logged; the page still renders.
 async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -> DetailToolbar {
     let (may_edit, may_delete) = wp_edit_delete_rights(store, ctx, id, "detail toolbar").await;
+    let may_copy = wp_may_copy(store, ctx, id, "detail toolbar").await;
     // "Create child" opens the new form for this work package's project, so it is offered
     // exactly when that form would open: a signed-in caller who may add work packages there.
     // It is not offered on a milestone (the representer: `next if represented.milestone?`) nor
@@ -732,6 +735,7 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
         }
     };
     let edit_href = format!("/work_packages/{id}/edit");
+    let copy_href = format!("/work_packages/{id}/copy");
     let delete_href = format!("/work_packages/{id}/delete");
     let child_href = format!("/work_packages/new?parent_id={id}");
     let (watch_form, fresh_cookie) = match watch_form(store, ctx, id).await {
@@ -742,6 +746,7 @@ async fn wp_detail_toolbar<S: WpStore>(store: &S, ctx: &WriteCtx<'_>, id: i64) -
         html: toolbar_with(
             &[
                 may_edit.then_some(("✎ Edit", edit_href.as_str(), "edit-link")),
+                may_copy.then_some(("Duplicate", copy_href.as_str(), "duplicate-link")),
                 may_add_child.then_some(("+ Create child", child_href.as_str(), "new-link")),
                 may_delete.then_some(("Delete", delete_href.as_str(), "delete-link")),
             ],
@@ -1143,6 +1148,7 @@ pub async fn work_package_detail(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     who: Option<Extension<Who>>,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Work package", "this page").into_response();
@@ -1226,8 +1232,9 @@ pub async fn work_package_detail(
             "/",
             &format!("Work package #{id} — {}", esc(&wp.subject)),
             &format!(
-                "{}<main>{}{fragment}</main>",
+                "{}<main>{}{}{fragment}</main>",
                 toolbar.html,
+                copy_dropped_notice(&query),
                 wp_tabs::tab_bar(id, wp_tabs::Tab::Overview)
             ),
         ))
@@ -2203,7 +2210,7 @@ async fn new_form_core<S: WpStore>(
         None => (write_guard::new_cookie_value(), true),
     };
     let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
-    let fragment = render_wp_new(fixed, parent.as_ref(), projects, &options, &token);
+    let fragment = render_wp_new(fixed, parent.as_ref(), projects, &options, &token, None);
     let parent_line = parent.as_ref().map_or_else(String::new, |p| {
         format!(
             "<p class=\"parent-breadcrumb\">Parent: <a href=\"/work_packages/{id}\">#{id} {subject}</a></p>",
@@ -2227,6 +2234,345 @@ async fn new_form_core<S: WpStore>(
         }
     }
     resp
+}
+
+// ── Work package duplicate ───────────────────────────────────────────
+
+/// The permission OpenProject's route map gives the `copy` page
+/// (`config/initializers/permissions.rb:339-347`, `work_packages: %i[copy]`).
+const COPY_WORK_PACKAGES: &str = "copy_work_packages";
+
+/// The permission the relation API asks for when the copy is related to its original:
+/// `POST /api/v3/work_packages/:id/relations`, what the browser calls after the copy is saved
+/// (`wp-copy.controller.ts:55-61`, `wp-relations.service.ts:185-204`).
+const MANAGE_WORK_PACKAGE_RELATIONS: &str = "manage_work_package_relations";
+
+/// What the create contract asks to write a version (the generated admission table:
+/// `target_versions` needs `assign_versions`; `parent` needs `manage_subtasks`, below).
+const ASSIGN_VERSIONS: &str = "assign_versions";
+
+const NOT_ALLOWED_TO_COPY: &str = "You are not allowed to duplicate this work package.";
+
+/// Why a duplicate of a work package is refused.
+enum CopyRefusal {
+    SignedOut,
+    NotFound,
+    Forbidden,
+    Store(String),
+}
+
+/// The one decision behind the Duplicate link, the copy form and the create that carries a
+/// `copied_from`.
+///
+/// OpenProject opens the page `GET /work_packages/:id/copy` after a global authorization,
+/// `do_authorize(..., global: true)`: `copy_work_packages` in *any* project (or on any shared
+/// work package) is enough (`work_packages_controller.rb:51,124-131`,
+/// `accounts/authorization.rb:83-87`, `permissions.rb:339-347`). The page then loads the
+/// original through the API as the caller and saves the copy through the create form, so
+/// reading the original needs `view_work_packages` and saving needs `add_work_packages`, both
+/// in the original's project (the project the copy is saved in). The port asks for exactly
+/// those three, in that order:
+///
+/// 1. signed in (the demo posture `allow_anonymous` does not count, see the sign-in guard);
+/// 2. `view_work_packages` in the original's project, or the same 404 as for an id that names
+///    nothing, so the answer is not an existence oracle;
+/// 3. `add_work_packages` in the original's project, else 403;
+/// 4. `copy_work_packages` through a membership in any active project, else 403.
+///
+/// OpenProject shows the toolbar link on `add_work_packages` alone
+/// (`work_package_representer.rb:110-120`) and lets the page refuse; the port shows it only
+/// where the page opens (`docs/decisions/0005-duplicate-follows-the-page-permission.md`).
+async fn authorize_copy<M: mutation::MutationStore + GrantStore>(
+    store: &M,
+    caller: &mutation::Caller,
+    id: i64,
+) -> Result<op_db::work_packages::WorkPackageRow, CopyRefusal> {
+    let fault = |e: String| CopyRefusal::Store(e);
+    if !matches!(caller, mutation::Caller::Actor { .. }) {
+        return Err(CopyRefusal::SignedOut);
+    }
+    let original = store
+        .find_wp(id)
+        .await
+        .map_err(|e| fault(format!("{e:?}")))?
+        .ok_or(CopyRefusal::NotFound)?;
+    let active = store
+        .project_active(original.project_id)
+        .await
+        .map_err(|e| fault(format!("{e:?}")))?;
+    let principal = store
+        .principal(caller, original.project_id)
+        .await
+        .map_err(|e| fault(format!("{e:?}")))?;
+    // A work package the caller may not view, in an archived project or not, answers as one
+    // that does not exist.
+    if !write_guard::may(&principal, active, VIEW_WORK_PACKAGES) {
+        return Err(CopyRefusal::NotFound);
+    }
+    if !write_guard::may(&principal, active, ADD_WORK_PACKAGES) {
+        return Err(CopyRefusal::Forbidden);
+    }
+    let copy_anywhere = match store.grants_for(caller, COPY_WORK_PACKAGES).await {
+        Ok(write_guard::AddGrants::Nobody) => false,
+        Ok(write_guard::AddGrants::Admin) => true,
+        Ok(write_guard::AddGrants::Projects(ids)) => !ids.is_empty(),
+        Err(e) => return Err(fault(e.0)),
+    };
+    if copy_anywhere {
+        Ok(original)
+    } else {
+        Err(CopyRefusal::Forbidden)
+    }
+}
+
+fn copy_refusal_page(r: CopyRefusal) -> Response {
+    match r {
+        CopyRefusal::SignedOut => forbidden(SIGN_IN_TO_EDIT),
+        CopyRefusal::Forbidden => forbidden(NOT_ALLOWED_TO_COPY),
+        CopyRefusal::NotFound => work_package_not_found(),
+        CopyRefusal::Store(e) => internal_error(e),
+    }
+}
+
+/// Whether the Duplicate link is offered for work package `id`: exactly when
+/// [`copy_form_core`] opens the form. A store fault hides the link and is logged.
+async fn wp_may_copy<S: WpStore>(
+    store: &S,
+    ctx: &WriteCtx<'_>,
+    id: i64,
+    context: &'static str,
+) -> bool {
+    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    match authorize_copy(&PageStore(store), &caller, id).await {
+        Ok(_) => true,
+        Err(CopyRefusal::Store(e)) => {
+            tracing::warn!(work_package = id, context, error = %e, "copy permission not checked");
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// GET `/work_packages/:id/copy` — the create form prefilled from work package `id`
+/// (OpenProject `GET /work_packages/:id/copy`, `config/routes.rb:1391`). It posts to the
+/// normal create with the original's id as `copied_from`.
+pub async fn work_package_copy_form(
+    Path(id): Path<i64>,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
+) -> Response {
+    let Some(pool) = state.db.clone() else {
+        return not_connected_page("Duplicate work package", "this page").into_response();
+    };
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    copy_form_core(&PgWpStore { pool }, id, &ctx).await
+}
+
+/// Core of [`work_package_copy_form`], generic over the store.
+async fn copy_form_core<S: WpStore>(store: &S, id: i64, ctx: &WriteCtx<'_>) -> Response {
+    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    let original = match authorize_copy(&PageStore(store), &caller, id).await {
+        Ok(o) => o,
+        Err(r) => return copy_refusal_page(r),
+    };
+    let options = store.edit_options().await;
+    let (cookie, fresh) = match write_guard::cookie_from_headers(ctx.headers) {
+        Some(c) => (c, false),
+        None => (write_guard::new_cookie_value(), true),
+    };
+    let token = write_guard::token_for(ctx.secret, &cookie, &actor_key(ctx.who));
+    let fragment = render_wp_new(
+        Some(original.project_id),
+        None,
+        &[],
+        &options,
+        &token,
+        Some(&original),
+    );
+    let mut resp = Html(page_shell_at(
+        "/",
+        &format!("Duplicate work package #{id}"),
+        &format!("{BREADCRUMB}<main>{fragment}</main>"),
+    ))
+    .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if fresh {
+        if let Ok(v) =
+            HeaderValue::from_str(&write_guard::set_cookie_value(&cookie, ctx.secure_cookie))
+        {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    resp
+}
+
+/// What a duplicate asks of the store besides the create itself: the relation between copy and
+/// original, and the lists the create contract checks the carried attributes against.
+#[allow(async_fn_in_trait)]
+trait CopyStore {
+    async fn insert_relation(&self, dto: CreateRelationDto) -> Result<(), String>;
+    /// The versions a work package of `project_id` may be given: open and shared with the
+    /// project, scope by scope as `Version.shared_with` (`WorkPackage#assignable_versions`,
+    /// `work_package/versions.rb:143-150`, `Project#assignable_versions`,
+    /// `projects/versions.rb:67-76`; `VersionRepository::find_open_assignable_for_project`).
+    async fn assignable_version_ids(&self, project_id: i64) -> Result<Vec<i64>, String>;
+    /// The people who may be assigned work in `project_id` (`Principal.possible_assignee`), the
+    /// list `assigned_to` and `responsible` are validated against.
+    async fn assignable_user_ids(&self, project_id: i64) -> Result<Vec<i64>, String>;
+    /// The project's own categories (`validate_category`, `base_contract.rb:386-392`).
+    async fn category_ids(&self, project_id: i64) -> Result<Vec<i64>, String>;
+}
+
+impl CopyStore for PgMutationStore {
+    async fn insert_relation(&self, dto: CreateRelationDto) -> Result<(), String> {
+        RelationRepository::new(self.pool.clone())
+            .create(dto)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn assignable_version_ids(&self, project_id: i64) -> Result<Vec<i64>, String> {
+        VersionRepository::new(self.pool.clone())
+            .find_open_assignable_for_project(project_id)
+            .await
+            .map(|rows| rows.into_iter().map(|v| v.id).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn assignable_user_ids(&self, project_id: i64) -> Result<Vec<i64>, String> {
+        MemberRepository::new(self.pool.clone())
+            .assignable_user_ids(project_id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn category_ids(&self, project_id: i64) -> Result<Vec<i64>, String> {
+        CategoryRepository::new(self.pool.clone())
+            .find_all_by_project(project_id)
+            .await
+            .map(|rows| rows.into_iter().map(|c| c.id).collect())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// The attributes a duplicate starts with that its form has no field for: parent, version,
+/// category and responsible, read from the original on the server.
+///
+/// OpenProject's Duplicate posts the original's whole `$source` to the create form
+/// (`wp-create.service.ts:139-160`, `copyWorkPackage`), and the create contract then validates
+/// each attribute for the new work package: the parent (`check_parent`: viewable, not a
+/// milestone, same project, `manage_subtasks`), the version (`assign_versions`, and in
+/// `assignable_versions`: open and shared with the project), the category (one of the
+/// project's) and the responsible person (in `assignable_responsibles`,
+/// `base_contract.rb:111-116`). Where the contract would answer with an error the browser shows
+/// it on the form. The port has no form field to show it on, so it drops the attribute instead
+/// and names it in the notice on the page the create redirects to: that is the divergence, a
+/// copy that exists without the attribute where OpenProject refuses until the user clears it.
+///
+/// Returns the dropped attribute names. A fault reading a list is an `Err`, never a silent drop.
+async fn carry_from_original<S: CreationStore + ParentStore + CopyStore>(
+    store: &S,
+    caller: &mutation::Caller,
+    original: &op_db::work_packages::WorkPackageRow,
+    params: &mut WorkPackageParams,
+) -> Result<Vec<&'static str>, String> {
+    let project = original.project_id;
+    let principal = mutation::MutationStore::principal(store, caller, project)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let mut dropped = Vec::new();
+    // A parent posted by hand stays with the check the create runs on it.
+    if let (None, Some(parent_id)) = (params.parent_id, original.parent_id) {
+        let by = ParentUse::Create {
+            child_project: Some(project),
+        };
+        match check_parent(store, caller, by, parent_id).await {
+            Ok(_) => params.parent_id = Some(parent_id),
+            Err(ParentRefusal::Store(e)) => return Err(e),
+            Err(_) => dropped.push("parent"),
+        }
+    }
+    if let Some(version_id) = original.version_id {
+        let allowed = write_guard::may(&principal, true, ASSIGN_VERSIONS)
+            && store
+                .assignable_version_ids(project)
+                .await?
+                .contains(&version_id);
+        if allowed {
+            params.version_id = Some(version_id);
+        } else {
+            dropped.push("version");
+        }
+    }
+    if let Some(category_id) = original.category_id {
+        if store.category_ids(project).await?.contains(&category_id) {
+            params.category_id = Some(category_id);
+        } else {
+            dropped.push("category");
+        }
+    }
+    if let Some(responsible_id) = original.responsible_id {
+        if store
+            .assignable_user_ids(project)
+            .await?
+            .contains(&responsible_id)
+        {
+            params.responsible_id = Some(responsible_id);
+        } else {
+            dropped.push("responsible");
+        }
+    }
+    Ok(dropped)
+}
+
+/// Relate the new copy to its original, as the browser does after a copy is saved:
+/// `addCommonRelation(copy, 'relates', original)` (`wp-copy.controller.ts:55-61`) posts
+/// `from = copy`, `to = original`, `type = relates` (`wp-relations.service.ts:185-204`). That
+/// call is its own request and needs `manage_work_package_relations`; a person without it
+/// still gets the copy, with no relation (the relation API refuses it). A failed insert is
+/// logged and the copy stands, as it does when the browser's second request fails.
+async fn relate_copy_to_original<S: CreationStore + CopyStore>(
+    store: &S,
+    caller: &mutation::Caller,
+    copy: &op_db::work_packages::WorkPackageRow,
+    original_id: i64,
+) {
+    // The relation request is made against the project as it is now: archiving it refuses the
+    // relation, as it refuses any write (`write_guard::may`'s project-active flag).
+    let project_active = match mutation::MutationStore::project_active(store, copy.project_id).await
+    {
+        Ok(active) => active,
+        Err(e) => {
+            tracing::warn!(copy = copy.id, error = ?e, "copy relation skipped: project state unreadable");
+            return;
+        }
+    };
+    let allowed = match store.principal(caller, copy.project_id).await {
+        Ok(principal) => {
+            write_guard::may(&principal, project_active, MANAGE_WORK_PACKAGE_RELATIONS)
+        }
+        Err(e) => {
+            tracing::warn!(copy = copy.id, error = ?e, "copy relation permission not checked");
+            false
+        }
+    };
+    if !allowed {
+        return;
+    }
+    let dto = CreateRelationDto {
+        from_id: copy.id,
+        to_id: original_id,
+        relation_type: relation_type::RELATES.to_string(),
+        lag: None,
+        description: None,
+    };
+    if let Err(e) = store.insert_relation(dto).await {
+        tracing::warn!(copy = copy.id, original = original_id, error = %e, "copy not related to its original");
+    }
 }
 
 /// The answer when the caller may not add work packages in the chosen project.
@@ -2259,6 +2605,7 @@ fn render_wp_new(
     projects: &[ProjectRow],
     options: &EditOptions,
     csrf_token: &str,
+    copy_of: Option<&op_db::work_packages::WorkPackageRow>,
 ) -> String {
     let class = project_work_item();
     let basis = wp_basis();
@@ -2310,47 +2657,70 @@ fn render_wp_new(
     // a child cannot be created with a blank date, because the boundary fills it from the
     // parent. The fix is in op-services and belongs in the next Charon batch; until then a
     // blank field gets the parent's date exactly as before.
-    let text = |required| InputData::Text {
-        value: String::new(),
+    // The values a duplicate starts from; a plain new form starts blank.
+    let first = |pick: fn(&op_db::work_packages::WorkPackageRow) -> Option<String>| {
+        copy_of.and_then(pick).unwrap_or_default()
+    };
+    let text = |value: String, required| InputData::Text {
+        value,
         required,
         placeholder: String::new(),
     };
-    let pick = |opts, required| InputData::Select {
-        value: String::new(),
-        required,
-        options: opts,
+    // The original's own value is always an option, even when the option list lacks it (a store
+    // fault leaves the list empty, and the list is capped), so a duplicate does not silently
+    // lose the type, status, priority or assignee it started from. The label is the bare id.
+    let pick = |value: String, mut opts: Vec<SelectOptionOwned>, required| {
+        if !value.is_empty() && !opts.iter().any(|o| o.value == value) {
+            opts.push(SelectOptionOwned {
+                label: format!("#{value}"),
+                value: value.clone(),
+            });
+        }
+        InputData::Select {
+            value,
+            required,
+            options: opts,
+        }
     };
     for name in WP_NEW_ORDER {
         let Some(column) = col(name) else { continue };
         let data = match *name {
-            "subject" => text(true),
+            "subject" => text(first(|w| Some(w.subject.clone())), true),
             "type_id" => pick(
+                first(|w| Some(w.type_id.to_string())),
                 select_options(&options.types, |t| (t.id, t.name.clone())),
                 false,
             ),
             "status_id" => pick(
+                first(|w| Some(w.status_id.to_string())),
                 select_options(&options.statuses, |s| (s.id, s.name.clone())),
                 false,
             ),
             "priority_id" => pick(
+                first(|w| w.priority_id.map(|v| v.to_string())),
                 select_options(&options.priorities, |p| (p.id, p.name.clone())),
                 false,
             ),
             "assigned_to_id" => pick(
+                first(|w| w.assigned_to_id.map(|v| v.to_string())),
                 select_options(&options.users, |u| (u.id, u.full_name())),
                 false,
             ),
-            "start_date" | "due_date" => InputData::Date {
-                value: String::new(),
+            "start_date" => InputData::Date {
+                value: first(|w| w.start_date.map(|d| d.to_string())),
+                required: false,
+            },
+            "due_date" => InputData::Date {
+                value: first(|w| w.due_date.map(|d| d.to_string())),
                 required: false,
             },
             "estimated_hours" => InputData::Number {
-                value: String::new(),
+                value: first(|w| w.estimated_hours.map(|h| h.to_string())),
                 required: false,
                 step: "0.01".to_string(),
             },
             "description" => InputData::TextArea {
-                value: String::new(),
+                value: first(|w| w.description.clone()),
                 rows: 6,
                 required: false,
                 placeholder: String::new(),
@@ -2365,16 +2735,37 @@ fn render_wp_new(
         });
     }
 
-    let cancel_href = match fixed_project {
-        Some(id) => format!("/projects/{id}"),
-        None => "/".to_string(),
+    // A duplicate posts to the normal create and says which work package it copies.
+    let copied_col = RenderColumn::new(
+        "copied_from".to_string(),
+        caption_for("copied_from"),
+        kind_for("copied_from", &class),
+    );
+    if let Some(original) = copy_of {
+        fields.push(FormFieldSource {
+            column: &copied_col,
+            css_classes: "",
+            hint: "",
+            data: InputData::Hidden {
+                value: original.id.to_string(),
+            },
+        });
+    }
+    let cancel_href = match (copy_of, fixed_project) {
+        (Some(original), _) => format!("/work_packages/{}", original.id),
+        (None, Some(id)) => format!("/projects/{id}"),
+        (None, None) => "/".to_string(),
+    };
+    let legend = match copy_of {
+        Some(original) => format!("Duplicate work package #{}", original.id),
+        None => "New work package".to_string(),
     };
     let src = FormSource {
         method: "post",
         action: "/work_packages",
         csrf_token,
         record_id: None,
-        legend: "New work package",
+        legend: &legend,
         submit_label: "Create",
         cancel_label: "Cancel",
         cancel_href: &cancel_href,
@@ -2407,7 +2798,7 @@ pub async fn work_package_create(
 }
 
 /// Core of [`work_package_create`], generic over the store.
-async fn create_core<S: CreationStore + ParentStore>(
+async fn create_core<S: CreationStore + ParentStore + CopyStore + GrantStore>(
     store: &S,
     ctx: &WriteCtx<'_>,
     form: &HashMap<String, String>,
@@ -2419,25 +2810,64 @@ async fn create_core<S: CreationStore + ParentStore>(
     if !ctx.csrf_ok(form) {
         return forbidden("Missing or invalid form token. Reload the form and try again.");
     }
-    let params = match parse_wp_create(form) {
+    let field_error = |e: FieldError| {
+        create_unprocessable(
+            form,
+            &[format!(
+                "{} ({}) is not valid. Expected {}; got “{}”.",
+                caption_for(e.field),
+                e.field,
+                e.expected,
+                e.value
+            )],
+        )
+    };
+    let mut params = match parse_wp_create(form) {
         Ok(p) => p,
-        Err(e) => {
+        Err(e) => return field_error(e),
+    };
+    let copied_from = match parse_copied_from(form) {
+        Ok(c) => c,
+        Err(e) => return field_error(e),
+    };
+    // A duplicate is checked against the original before anything is written, by the decision
+    // the link and the form use, and is created in the original's project.
+    let original = match copied_from {
+        None => None,
+        Some(oid) => match authorize_copy(store, &caller, oid).await {
+            Ok(o) => Some(o),
+            Err(r) => return copy_refusal_page(r),
+        },
+    };
+    let posted_parent = params.parent_id;
+    let mut dropped = Vec::new();
+    if let Some(o) = &original {
+        if params.project_id != Some(o.project_id) {
             return create_unprocessable(
                 form,
-                &[format!(
-                    "{} ({}) is not valid. Expected {}; got “{}”.",
-                    caption_for(e.field),
-                    e.field,
-                    e.expected,
-                    e.value
-                )],
+                &["A duplicate is created in the project of its original.".to_string()],
             );
         }
-    };
+    }
+    // The assignee is checked like the responsible person (`validate_people_visible` with
+    // `assignable_assignees`, `base_contract.rb:103-116,245-254`), for a plain create and a
+    // duplicate alike. A duplicate's assignee is prefilled in the form but posted by the client,
+    // so it is checked on the server.
+    match check_assignee(store, &caller, params.project_id, params.assigned_to_id).await {
+        Ok(None) => {}
+        Ok(Some(message)) => return create_unprocessable(form, &[message]),
+        Err(e) => return internal_error(e),
+    }
+    if let Some(o) = &original {
+        dropped = match carry_from_original(store, &caller, o, &mut params).await {
+            Ok(d) => d,
+            Err(e) => return internal_error(e),
+        };
+    }
     // The boundary checks only `manage_subtasks` in the child's project; the parent validators
     // are in its NOT_EVALUATED list. NOTE: they belong in op-services and move there with the
-    // next Charon batch.
-    if let Some(parent_id) = params.parent_id {
+    // next Charon batch. A parent carried from the original passed this check already.
+    if let Some(parent_id) = posted_parent {
         let by = ParentUse::Create {
             child_project: params.project_id,
         };
@@ -2448,7 +2878,12 @@ async fn create_core<S: CreationStore + ParentStore>(
         }
     }
     match mutation::create(store, &caller, params).await {
-        Ok(row) => Redirect::to(&format!("/work_packages/{}", row.id)).into_response(),
+        Ok(row) => {
+            if let Some(o) = &original {
+                relate_copy_to_original(store, &caller, &row, o.id).await;
+            }
+            Redirect::to(&created_location(row.id, &dropped)).into_response()
+        }
         Err(MutationError::Unauthenticated) => forbidden(SIGN_IN_TO_EDIT),
         Err(MutationError::Forbidden) => forbidden(NOT_ALLOWED_TO_ADD),
         Err(MutationError::Invalid(v)) => create_unprocessable(form, &validation_lines(&v)),
@@ -2460,6 +2895,83 @@ async fn create_core<S: CreationStore + ParentStore>(
         ),
         Err(MutationError::Conflict(m) | MutationError::Store(m)) => internal_error(m),
     }
+}
+
+/// The refusal for an assignee who may not be assigned work in the project, or `None`.
+///
+/// OpenProject: `validate_people_visible :assigned_to, "assigned_to_id", assignable_assignees`
+/// (`base_contract.rb:103-109,600-614`); a blank or zero id passes, and the message is
+/// `api_v3.errors.validation.invalid_user_assigned_to_work_package` with the attribute name
+/// "Assignee". The list is read only for a caller who may add work packages in the project: a
+/// caller who may not gets the create's own refusal, and learns nothing about who is assignable.
+/// A fault reading the list is an `Err`, never a pass.
+async fn check_assignee<S: CreationStore + CopyStore>(
+    store: &S,
+    caller: &mutation::Caller,
+    project_id: Option<i64>,
+    assignee: Option<i64>,
+) -> Result<Option<String>, String> {
+    let (Some(project), Some(assignee)) = (project_id, assignee.filter(|id| *id != 0)) else {
+        return Ok(None);
+    };
+    let (active, principal) = match (
+        mutation::MutationStore::project_active(store, project).await,
+        mutation::MutationStore::principal(store, caller, project).await,
+    ) {
+        (Ok(a), Ok(p)) => (a, p),
+        (Err(e), _) | (_, Err(e)) => return Err(format!("{e:?}")),
+    };
+    if !write_guard::may(&principal, active, mutation::ADD_WORK_PACKAGES) {
+        return Ok(None);
+    }
+    if store
+        .assignable_user_ids(project)
+        .await?
+        .contains(&assignee)
+    {
+        Ok(None)
+    } else {
+        Ok(Some(
+            "The chosen user is not allowed to be 'Assignee' for this work package.".to_string(),
+        ))
+    }
+}
+
+/// Where a create redirects: the new work package, with the attributes a duplicate could not
+/// carry over named in `copy_dropped` (see [`carry_from_original`]).
+fn created_location(id: i64, dropped: &[&str]) -> String {
+    if dropped.is_empty() {
+        format!("/work_packages/{id}")
+    } else {
+        format!("/work_packages/{id}?copy_dropped={}", dropped.join(","))
+    }
+}
+
+/// The notice the detail page shows after a duplicate: which attributes of the original the
+/// copy does not have, because the person may not set them on a new work package. Only the four
+/// names a duplicate can drop are read from the query, in a fixed order; anything else is
+/// ignored, so the page never echoes a posted string.
+fn copy_dropped_notice(query: &HashMap<String, String>) -> String {
+    const CARRIED: [(&str, &str); 4] = [
+        ("parent", "parent"),
+        ("version", "version"),
+        ("category", "category"),
+        ("responsible", "responsible person"),
+    ];
+    let asked = query.get("copy_dropped").map_or("", String::as_str);
+    let names: Vec<&str> = CARRIED
+        .iter()
+        .filter(|(key, _)| asked.split(',').any(|a| a == *key))
+        .map(|(_, label)| *label)
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<p class=\"notice copy-notice\">Duplicated without the original's {}: not allowed or \
+         not available for the new work package.</p>",
+        names.join(", ")
+    )
 }
 
 /// What a parent is wanted for.
@@ -2559,16 +3071,18 @@ fn validation_lines(v: &op_core::error::ValidationErrors) -> Vec<String> {
 
 /// HTTP 422 for a refused create; nothing was saved.
 fn create_unprocessable(form: &HashMap<String, String>, lines: &[String]) -> Response {
-    // The way back keeps the submitted project, so a form opened for a project reopens for it.
+    // The way back keeps the submitted project, so a form opened for a project reopens for it;
+    // a child goes back to its child form and a duplicate to its own copy form.
+    let id_of = |key: &str| form.get(key).and_then(|p| p.trim().parse::<i64>().ok());
     let back = match (
-        form.get("parent_id")
-            .and_then(|p| p.trim().parse::<i64>().ok()),
-        form.get("project_id")
-            .and_then(|p| p.trim().parse::<i64>().ok()),
+        id_of("copied_from"),
+        id_of("parent_id"),
+        id_of("project_id"),
     ) {
-        (Some(parent), _) => format!("/work_packages/new?parent_id={parent}"),
-        (None, Some(id)) => format!("/work_packages/new?project_id={id}"),
-        (None, None) => "/work_packages/new".to_string(),
+        (Some(original), _, _) => format!("/work_packages/{original}/copy"),
+        (None, Some(parent), _) => format!("/work_packages/new?parent_id={parent}"),
+        (None, None, Some(id)) => format!("/work_packages/new?project_id={id}"),
+        (None, None, None) => "/work_packages/new".to_string(),
     };
     let items: String = lines
         .iter()
@@ -2609,6 +3123,13 @@ fn parse_wp_create(form: &HashMap<String, String>) -> Result<WorkPackageParams, 
         })?,
         parent_id: parse_field(form, "parent_id", "a whole number", int)?,
         ..WorkPackageParams::default()
+    })
+}
+
+/// The id of the work package a submitted form duplicates; blank means a plain create.
+fn parse_copied_from(form: &HashMap<String, String>) -> Result<Option<i64>, FieldError> {
+    parse_field(form, "copied_from", "a whole number", |s| {
+        s.parse::<i64>().ok()
     })
 }
 
@@ -6202,6 +6723,99 @@ mod tests {
         }
     }
 
+    /// The duplicate form starts from the original: each editable field carries the original's
+    /// value (selects with it selected), and the form names the original in a hidden
+    /// `copied_from` and the original's project in a hidden `project_id`. A plain new form has
+    /// neither the values nor the field.
+    #[test]
+    fn render_wp_new_for_a_duplicate_starts_from_the_original() {
+        let mut orig = work_package(101, "Source subject", 10, 2, 0);
+        orig.description = Some("Source body".to_string());
+        orig.priority_id = Some(5);
+        orig.assigned_to_id = Some(8);
+        orig.start_date = chrono::NaiveDate::from_ymd_opt(2026, 12, 1);
+        orig.due_date = chrono::NaiveDate::from_ymd_opt(2026, 12, 24);
+        orig.estimated_hours = Some(7.5);
+        let options = EditOptions {
+            statuses: vec![status(1, "New", 1), status(2, "In Progress", 2)],
+            types: vec![wp_type(1, "Bug")],
+            priorities: vec![priority(4, "Low"), priority(5, "High")],
+            users: vec![user(7, "Jane", "Doe"), user(8, "John", "Smith")],
+        };
+        let html = render_wp_new(Some(10), None, &[], &options, "tok", Some(&orig));
+        assert!(html.contains("value=\"Source subject\""), "{html}");
+        assert!(html.contains("Source body"), "{html}");
+        assert!(
+            html.contains("<option value=\"5\" selected>High</option>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<option value=\"8\" selected>John Smith</option>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<option value=\"2\" selected>In Progress</option>"),
+            "{html}"
+        );
+        assert!(html.contains("value=\"2026-12-01\""), "{html}");
+        assert!(html.contains("value=\"2026-12-24\""), "{html}");
+        assert!(html.contains("value=\"7.5\""), "{html}");
+        assert!(
+            html.contains("<input type=\"hidden\" name=\"copied_from\" value=\"101\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<input type=\"hidden\" name=\"project_id\" value=\"10\">"),
+            "{html}"
+        );
+        assert!(html.contains("action=\"/work_packages\""), "{html}");
+        assert!(html.contains("Duplicate work package #101"), "{html}");
+        // The plain form is unchanged: blank, and no copied_from.
+        let plain = render_wp_new(Some(10), None, &[], &options, "tok", None);
+        assert!(!plain.contains("copied_from"), "{plain}");
+        assert!(!plain.contains("Source subject"), "{plain}");
+    }
+
+    /// The original's type, status, priority and assignee stay selected when the option lists
+    /// lack them (a store fault empties a list; the user list is capped), shown by their id.
+    /// An option the list does have is not repeated, and a plain form adds none.
+    #[test]
+    fn a_duplicate_keeps_values_missing_from_the_option_lists() {
+        let mut orig = work_package(101, "Source subject", 10, 2, 0);
+        orig.priority_id = Some(5);
+        orig.assigned_to_id = Some(8);
+        let faulted = EditOptions::default();
+        let html = render_wp_new(Some(10), None, &[], &faulted, "tok", Some(&orig));
+        for (id, field) in [
+            (1, "type_id"),
+            (2, "status_id"),
+            (5, "priority_id"),
+            (8, "assigned_to_id"),
+        ] {
+            assert!(
+                html.contains(&format!("<option value=\"{id}\" selected>#{id}</option>")),
+                "{field}: {html}"
+            );
+        }
+        // A listed value keeps its name and appears once.
+        let listed = EditOptions {
+            priorities: vec![priority(5, "High")],
+            ..EditOptions::default()
+        };
+        let html = render_wp_new(Some(10), None, &[], &listed, "tok", Some(&orig));
+        assert_eq!(html.matches("<option value=\"5\"").count(), 1, "{html}");
+        assert!(
+            html.contains("<option value=\"5\" selected>High</option>"),
+            "{html}"
+        );
+        // A form that copies nothing invents no option.
+        let plain = render_wp_new(Some(10), None, &[], &faulted, "tok", None);
+        assert!(
+            !plain.contains("#5</option>") && !plain.contains("#8</option>"),
+            "{plain}"
+        );
+    }
+
     /// Proves the edit-form render path (`render_form` / `HtmlForm`)
     /// works end-to-end without a DB: fake row + family-edge lookup
     /// tables in, HTML containing a `<form>`, a `<select>` with the
@@ -6599,6 +7213,19 @@ mod write_path_tests {
         update_fails: bool,
         deletes: Mutex<Vec<i64>>,
         inserts: Mutex<Vec<op_db::work_packages::CreateWorkPackageDto>>,
+        /// The relations a duplicate asked to insert.
+        relations: Mutex<Vec<CreateRelationDto>>,
+        /// Whether inserting a relation fails.
+        relation_fails: bool,
+        /// Other work packages by id (a parent in another project); an id that is neither one of
+        /// these nor `wp`'s own finds nothing.
+        others: HashMap<i64, op_db::work_packages::WorkPackageRow>,
+        /// Versions, people and categories a work package of the project may be given.
+        assignable_versions: Vec<i64>,
+        assignable_users: Vec<i64>,
+        categories: Vec<i64>,
+        /// Which of those lists fail to read: "versions", "people" or "categories".
+        lists_fail: Vec<&'static str>,
         /// (login, work package id) pairs that watch.
         watchers: Mutex<HashSet<(String, i64)>>,
         /// Whether every type is a milestone type.
@@ -6617,6 +7244,13 @@ mod write_path_tests {
                 update_fails: false,
                 deletes: Mutex::new(Vec::new()),
                 inserts: Mutex::new(Vec::new()),
+                relations: Mutex::new(Vec::new()),
+                relation_fails: false,
+                others: HashMap::new(),
+                assignable_versions: Vec::new(),
+                assignable_users: Vec::new(),
+                categories: Vec::new(),
+                lists_fail: Vec::new(),
                 watchers: Mutex::new(HashSet::new()),
                 milestone: false,
             }
@@ -6634,9 +7268,16 @@ mod write_path_tests {
     impl WpStore for Fake {
         async fn find_wp(
             &self,
-            _id: i64,
+            id: i64,
         ) -> Result<Option<op_db::work_packages::WorkPackageRow>, StoreError> {
-            self.wp.clone()
+            if let Some(row) = self.others.get(&id) {
+                return Ok(Some(row.clone()));
+            }
+            match &self.wp {
+                Ok(Some(row)) if row.id == id => Ok(Some(row.clone())),
+                Ok(_) => Ok(None),
+                Err(e) => Err(e.clone()),
+            }
         }
         async fn project_active(&self, _project_id: i64) -> Result<bool, StoreError> {
             self.active.clone()
@@ -6667,16 +7308,16 @@ mod write_path_tests {
                 Some(_) => Principal::Anonymous { allowed: false },
             })
         }
-        async fn add_grants(
+        async fn permission_grants(
             &self,
-            who: Option<&Who>,
-            _allow_anonymous: bool,
+            caller: &Caller,
+            permission: &str,
         ) -> Result<write_guard::AddGrants, StoreError> {
             use write_guard::AddGrants;
             if self.principal_fails {
                 return Err(StoreError("boom".into()));
             }
-            if !matches!(who, Some(Who::Caller { .. })) {
+            if !matches!(caller, Caller::Actor { .. }) {
                 return Ok(AddGrants::Nobody);
             }
             if self.admin {
@@ -6688,7 +7329,7 @@ mod write_path_tests {
             let mut ids: Vec<i64> = self
                 .memberships
                 .iter()
-                .filter(|(_, perms)| perms.contains(mutation::ADD_WORK_PACKAGES))
+                .filter(|(_, perms)| perms.contains(permission))
                 .map(|(id, _)| *id)
                 .collect();
             ids.sort_unstable();
@@ -6745,6 +7386,34 @@ mod write_path_tests {
         ) -> Result<(), MutationError> {
             self.0.deletes.lock().unwrap().push(id);
             Ok(())
+        }
+    }
+
+    impl CopyStore for PageStore<'_, Fake> {
+        async fn insert_relation(&self, dto: CreateRelationDto) -> Result<(), String> {
+            if self.0.relation_fails {
+                return Err("relation insert failed".into());
+            }
+            self.0.relations.lock().unwrap().push(dto);
+            Ok(())
+        }
+        async fn assignable_version_ids(&self, _project_id: i64) -> Result<Vec<i64>, String> {
+            if self.0.lists_fail.contains(&"versions") {
+                return Err("versions unreadable".into());
+            }
+            Ok(self.0.assignable_versions.clone())
+        }
+        async fn assignable_user_ids(&self, _project_id: i64) -> Result<Vec<i64>, String> {
+            if self.0.lists_fail.contains(&"people") {
+                return Err("people unreadable".into());
+            }
+            Ok(self.0.assignable_users.clone())
+        }
+        async fn category_ids(&self, _project_id: i64) -> Result<Vec<i64>, String> {
+            if self.0.lists_fail.contains(&"categories") {
+                return Err("categories unreadable".into());
+            }
+            Ok(self.0.categories.clone())
         }
     }
 
@@ -8635,7 +9304,10 @@ mod write_path_tests {
         let resp = detail_lookup(&broken, 1).await.unwrap_err();
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
-        assert_eq!(detail_lookup(&Fake::new(), 1).await.unwrap().id, wp().id);
+        assert_eq!(
+            detail_lookup(&Fake::new(), wp().id).await.unwrap().id,
+            wp().id
+        );
     }
 
     /// An unknown id on the edit, update and delete pages is the same not-found page.
@@ -8684,5 +9356,801 @@ mod write_path_tests {
         assert_eq!(wp_short_target("a b"), "/work_packages/a%20b");
         // A non-alphanumeric "format" is dropped, as the Rails block drops it.
         assert_eq!(wp_short_target("12.x-y"), "/work_packages/12");
+    }
+
+    // ── duplicate ────────────────────────────────────────────────────
+
+    const DUPLICATOR: [&str; 3] = [
+        VIEW_WORK_PACKAGES,
+        mutation::ADD_WORK_PACKAGES,
+        COPY_WORK_PACKAGES,
+    ];
+
+    /// A work package with every attribute a copy carries, in `PROJECT`.
+    fn original() -> op_db::work_packages::WorkPackageRow {
+        let mut o = wp();
+        o.subject = "Source subject".into();
+        o.description = Some("Source body".into());
+        o.priority_id = Some(5);
+        o.assigned_to_id = Some(8);
+        o.responsible_id = Some(9);
+        o.version_id = Some(3);
+        o.parent_id = Some(50);
+        o.category_id = Some(2);
+        o
+    }
+
+    /// Everything a duplicate needs, plus the permissions that let it carry the original's
+    /// version and parent and relate the copy to it.
+    fn carrier() -> Fake {
+        let mut f = Fake::new().member_of(
+            PROJECT,
+            &[
+                VIEW_WORK_PACKAGES,
+                mutation::ADD_WORK_PACKAGES,
+                COPY_WORK_PACKAGES,
+                ASSIGN_VERSIONS,
+                MANAGE_SUBTASKS,
+                MANAGE_WORK_PACKAGE_RELATIONS,
+            ],
+        );
+        f.wp = Ok(Some(original()));
+        // The original's parent, in the same project.
+        f.others.insert(50, {
+            let mut p = original();
+            p.id = 50;
+            p.parent_id = None;
+            p
+        });
+        // What the original's version, responsible person and category are checked against.
+        f.assignable_versions = vec![3];
+        f.assignable_users = vec![8, 9];
+        f.categories = vec![2];
+        f
+    }
+
+    fn duplicator() -> Fake {
+        let mut f = Fake::new().member_of(PROJECT, &DUPLICATOR);
+        f.wp = Ok(Some(original()));
+        f
+    }
+
+    #[tokio::test]
+    async fn the_copy_form_opens_prefilled_for_a_permitted_member() {
+        let (who, none) = (alice(), HeaderMap::new());
+        let resp = copy_form_core(&duplicator(), 101, &ctx(Some(&who), &none, false)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = body(resp).await;
+        assert!(html.contains("value=\"Source subject\""), "{html}");
+        assert!(html.contains("Source body"), "{html}");
+        assert!(
+            html.contains("<input type=\"hidden\" name=\"copied_from\" value=\"101\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<input type=\"hidden\" name=\"project_id\" value=\"10\">"),
+            "{html}"
+        );
+    }
+
+    /// The Duplicate link, the copy form and the create that carries `copied_from` give one
+    /// answer for every kind of caller.
+    #[tokio::test]
+    async fn the_duplicate_link_the_form_and_the_create_agree_across_callers() {
+        let alice = alice();
+        let none = HeaderMap::new();
+        let with = |project: i64, perms: &[&str]| {
+            let mut f = Fake::new().member_of(project, perms);
+            f.wp = Ok(Some(original()));
+            f
+        };
+        let may_add_only = with(PROJECT, &[VIEW_WORK_PACKAGES, mutation::ADD_WORK_PACKAGES]);
+        let may_copy_only = with(PROJECT, &[VIEW_WORK_PACKAGES, COPY_WORK_PACKAGES]);
+        let may_edit_only = with(PROJECT, &[VIEW_WORK_PACKAGES, EDIT_WORK_PACKAGES]);
+        // Add and copy but no view: OpenProject could not read the original for the form.
+        let blind = with(PROJECT, &[mutation::ADD_WORK_PACKAGES, COPY_WORK_PACKAGES]);
+        let may_all = duplicator();
+        // View and add in the original's project, copy only through a membership elsewhere:
+        // the page route asks for `copy_work_packages` in any project.
+        let mut copy_elsewhere = with(PROJECT, &[VIEW_WORK_PACKAGES, mutation::ADD_WORK_PACKAGES]);
+        copy_elsewhere.memberships.insert(
+            OTHER_PROJECT,
+            HashSet::from([COPY_WORK_PACKAGES.to_string()]),
+        );
+        let mut admin = Fake::new();
+        admin.admin = true;
+        admin.wp = Ok(Some(original()));
+        let mut elsewhere = with(OTHER_PROJECT, &DUPLICATOR);
+        elsewhere.wp = Ok(Some(original()));
+        let mut archived = duplicator();
+        archived.active = Ok(false);
+        let mut broken = duplicator();
+        broken.wp = Err(StoreError("connection reset".into()));
+        // (label, store, caller, the demo posture, expected)
+        let cases: [(&str, &Fake, Option<&Who>, bool, bool); 12] = [
+            ("add, view and copy", &may_all, Some(&alice), false, true),
+            (
+                "add without copy",
+                &may_add_only,
+                Some(&alice),
+                false,
+                false,
+            ),
+            (
+                "copy without add",
+                &may_copy_only,
+                Some(&alice),
+                false,
+                false,
+            ),
+            (
+                "add and copy without view",
+                &blind,
+                Some(&alice),
+                false,
+                false,
+            ),
+            ("only edit", &may_edit_only, Some(&alice), false, false),
+            (
+                "copy only elsewhere",
+                &copy_elsewhere,
+                Some(&alice),
+                false,
+                true,
+            ),
+            ("admin", &admin, Some(&alice), false, true),
+            (
+                "member of another project",
+                &elsewhere,
+                Some(&alice),
+                false,
+                false,
+            ),
+            ("archived project", &archived, Some(&alice), false, false),
+            ("signed out", &may_all, None, false, false),
+            // The demo posture lets an anonymous principal pass every permission, so the
+            // sign-in guard is the only thing that refuses it.
+            ("anonymous, demo posture", &may_all, None, true, false),
+            ("store fault", &broken, Some(&alice), false, false),
+        ];
+        let mut shown_any = false;
+        for (label, fake, who, demo, expect) in cases {
+            let cx = ctx(who, &none, demo);
+            let opens = copy_form_core(fake, 101, &cx).await.status() == StatusCode::OK;
+            let bar = wp_detail_toolbar(fake, &cx, 101).await.html;
+            let shown = bar.contains("href=\"/work_packages/101/copy\"");
+            assert_eq!(shown, expect, "{label}: {bar}");
+            assert_eq!(shown, opens, "{label}: link and form disagree");
+            // The create refuses exactly where the form does.
+            let c = cookie();
+            let headers = headers_with_cookie(&c);
+            let form = create_form(
+                &c,
+                &[
+                    ("project_id", "10"),
+                    ("subject", "x"),
+                    ("copied_from", "101"),
+                ],
+            );
+            let (writes, relations) = (
+                fake.inserts.lock().unwrap().len(),
+                fake.relations.lock().unwrap().len(),
+            );
+            let created = create_core(&PageStore(fake), &ctx(who, &headers, demo), &form)
+                .await
+                .status()
+                == StatusCode::SEE_OTHER;
+            assert_eq!(created, opens, "{label}: create and form disagree");
+            if !created {
+                assert_eq!(fake.inserts.lock().unwrap().len(), writes, "{label}: wrote");
+                assert_eq!(
+                    fake.relations.lock().unwrap().len(),
+                    relations,
+                    "{label}: related"
+                );
+            }
+            shown_any |= shown;
+        }
+        assert!(shown_any, "shown to someone, or this proves nothing");
+    }
+
+    /// The copy form turns a signed-out caller away with the sign-in message, even in the demo
+    /// posture where an anonymous principal would pass every permission check.
+    #[tokio::test]
+    async fn the_copy_form_asks_a_signed_out_caller_to_sign_in() {
+        let none = HeaderMap::new();
+        for demo in [false, true] {
+            let resp = copy_form_core(&duplicator(), 101, &ctx(None, &none, demo)).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "demo={demo}");
+            assert!(body(resp).await.contains(SIGN_IN_TO_EDIT), "demo={demo}");
+        }
+    }
+
+    /// A work package the caller may not view answers exactly like an id that names nothing, on
+    /// the copy form and on the create, so the answer is not an existence oracle; one the caller
+    /// may view but not duplicate is a plain 403.
+    #[tokio::test]
+    async fn a_hidden_original_answers_like_an_unknown_one() {
+        let (who, none) = (alice(), HeaderMap::new());
+        let cx = ctx(Some(&who), &none, false);
+        let mut hidden =
+            Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES, COPY_WORK_PACKAGES]);
+        hidden.wp = Ok(Some(original()));
+        let mut unknown = Fake::new();
+        unknown.wp = Ok(None);
+        let (h, u) = (
+            copy_form_core(&hidden, 101, &cx).await,
+            copy_form_core(&unknown, 101, &cx).await,
+        );
+        assert_eq!(
+            (h.status(), u.status()),
+            (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND)
+        );
+        assert_eq!(body(h).await, body(u).await);
+        let c = cookie();
+        let headers = headers_with_cookie(&c);
+        let form = create_form(
+            &c,
+            &[
+                ("project_id", "10"),
+                ("subject", "x"),
+                ("copied_from", "101"),
+            ],
+        );
+        let cx = ctx(Some(&who), &headers, false);
+        let (h, u) = (
+            create_core(&PageStore(&hidden), &cx, &form).await,
+            create_core(&PageStore(&unknown), &cx, &form).await,
+        );
+        assert_eq!(
+            (h.status(), u.status()),
+            (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND)
+        );
+        assert_eq!(body(h).await, body(u).await);
+        // Viewable but not duplicable: the caller can see it exists, so 403 leaks nothing.
+        let mut viewable = Fake::new().member_of(PROJECT, &[VIEW_WORK_PACKAGES]);
+        viewable.wp = Ok(Some(original()));
+        let none = HeaderMap::new();
+        let resp = copy_form_core(&viewable, 101, &ctx(Some(&who), &none, false)).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_copy_form_answers_404_for_an_unknown_original() {
+        let (who, none) = (alice(), HeaderMap::new());
+        let mut gone = duplicator();
+        gone.wp = Ok(None);
+        let resp = copy_form_core(&gone, 101, &ctx(Some(&who), &none, false)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_is_created_with_the_originals_attributes_and_one_relates_relation() {
+        let fake = carrier();
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let form = create_form(
+            &c,
+            &[
+                ("project_id", "10"),
+                ("subject", "Edited copy"),
+                ("assigned_to_id", "8"),
+                ("priority_id", "5"),
+                ("copied_from", "101"),
+            ],
+        );
+        let resp = create_core(&PageStore(&fake), &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{}", body(resp).await);
+        assert_eq!(resp.headers()[header::LOCATION], "/work_packages/500");
+        let inserts = fake.inserts.lock().unwrap();
+        assert_eq!(inserts.len(), 1);
+        let dto = &inserts[0];
+        // The edited subject is kept; assignee and priority are the original's; the attributes
+        // the form does not carry come from the original.
+        assert_eq!(dto.subject, "Edited copy");
+        assert_eq!((dto.assigned_to_id, dto.priority_id), (Some(8), Some(5)));
+        assert_eq!(
+            (
+                dto.version_id,
+                dto.parent_id,
+                dto.category_id,
+                dto.responsible_id
+            ),
+            (Some(3), Some(50), Some(2), Some(9))
+        );
+        // Exactly one relation: from the copy to the original, of type relates.
+        let relations = fake.relations.lock().unwrap();
+        assert_eq!(relations.len(), 1);
+        let r = &relations[0];
+        assert_eq!(
+            (r.from_id, r.to_id, r.relation_type.as_str()),
+            (500, 101, "relates")
+        );
+    }
+
+    /// Create the duplicate of `original()` on `fake` and return the response and the one row it
+    /// inserted (if any).
+    async fn duplicate_on(
+        fake: &Fake,
+    ) -> (Response, Option<op_db::work_packages::CreateWorkPackageDto>) {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let form = create_form(
+            &c,
+            &[
+                ("project_id", "10"),
+                ("subject", "c"),
+                ("copied_from", "101"),
+            ],
+        );
+        let resp = create_core(&PageStore(fake), &ctx(Some(&who), &headers, false), &form).await;
+        let row = fake.inserts.lock().unwrap().first().cloned();
+        (resp, row)
+    }
+
+    fn location(resp: &Response) -> String {
+        resp.headers()[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// Everything the original has passes the create contract's checks for the copy, so all four
+    /// server-carried attributes are carried and the copy is not flagged.
+    #[tokio::test]
+    async fn a_duplicate_carries_what_the_contract_would_accept() {
+        let (resp, row) = duplicate_on(&carrier()).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/work_packages/500");
+        let dto = row.unwrap();
+        assert_eq!(
+            (
+                dto.version_id,
+                dto.parent_id,
+                dto.category_id,
+                dto.responsible_id
+            ),
+            (Some(3), Some(50), Some(2), Some(9))
+        );
+    }
+
+    /// Each server-carried attribute is dropped when OpenProject's create contract would refuse
+    /// it for the copy, the copy is still created with the rest, and the redirect names exactly
+    /// the dropped attribute. One case per rule, each on a store that carries everything else.
+    #[tokio::test]
+    async fn a_duplicate_drops_and_names_each_attribute_the_contract_would_refuse() {
+        let without = |mut f: Fake, perm: &str| {
+            f.memberships.get_mut(&PROJECT).unwrap().remove(perm);
+            f
+        };
+        let mut milestone_parent = carrier();
+        milestone_parent.milestone = true;
+        let mut parent_elsewhere = carrier();
+        parent_elsewhere.others.insert(50, {
+            let mut p = original();
+            p.id = 50;
+            p.project_id = OTHER_PROJECT;
+            p
+        });
+        // The caller may view the parent and manage subtasks in its project, so only the
+        // other-project rule can drop it.
+        parent_elsewhere.memberships.insert(
+            OTHER_PROJECT,
+            HashSet::from([VIEW_WORK_PACKAGES.to_string(), MANAGE_SUBTASKS.to_string()]),
+        );
+        let mut closed_version = carrier();
+        closed_version.assignable_versions = vec![];
+        let mut other_category = carrier();
+        other_category.categories = vec![7];
+        let mut nobody_to_assign = carrier();
+        nobody_to_assign.assignable_users = vec![];
+        // (label, store, dropped attribute, the four attributes the copy gets:
+        //  version, parent, category, responsible)
+        let cases = [
+            (
+                "no manage_subtasks",
+                without(carrier(), MANAGE_SUBTASKS),
+                "parent",
+                (Some(3), None, Some(2), Some(9)),
+            ),
+            (
+                "parent is a milestone",
+                milestone_parent,
+                "parent",
+                (Some(3), None, Some(2), Some(9)),
+            ),
+            (
+                "parent in a project the caller may view, but another project",
+                parent_elsewhere,
+                "parent",
+                (Some(3), None, Some(2), Some(9)),
+            ),
+            (
+                "no assign_versions",
+                without(carrier(), ASSIGN_VERSIONS),
+                "version",
+                (None, Some(50), Some(2), Some(9)),
+            ),
+            (
+                "version closed or not shared",
+                closed_version,
+                "version",
+                (None, Some(50), Some(2), Some(9)),
+            ),
+            (
+                "category of another project",
+                other_category,
+                "category",
+                (Some(3), Some(50), None, Some(9)),
+            ),
+            (
+                "responsible not assignable",
+                nobody_to_assign,
+                "responsible",
+                (Some(3), Some(50), Some(2), None),
+            ),
+        ];
+        for (label, fake, dropped, carried) in cases {
+            let (resp, row) = duplicate_on(&fake).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{label}");
+            assert_eq!(
+                location(&resp),
+                format!("/work_packages/500?copy_dropped={dropped}"),
+                "{label}"
+            );
+            let dto = row.unwrap_or_else(|| panic!("{label}: nothing created"));
+            assert_eq!(
+                (
+                    dto.version_id,
+                    dto.parent_id,
+                    dto.category_id,
+                    dto.responsible_id
+                ),
+                carried,
+                "{label}"
+            );
+        }
+    }
+
+    /// The scenario the permission checks exist for: the original's parent is in a project the
+    /// caller cannot view. The copy must not become its child, and must not reveal it either.
+    #[tokio::test]
+    async fn a_duplicate_does_not_become_the_child_of_a_parent_the_caller_cannot_view() {
+        let mut fake = carrier();
+        fake.others.insert(50, {
+            let mut p = original();
+            p.id = 50;
+            p.project_id = OTHER_PROJECT;
+            p
+        });
+        // No membership at all in OTHER_PROJECT: the parent is invisible to the caller.
+        let (resp, row) = duplicate_on(&fake).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(row.unwrap().parent_id, None);
+        assert_eq!(location(&resp), "/work_packages/500?copy_dropped=parent");
+    }
+
+    /// Post a create for `PROJECT` with `extra` fields on top of subject and project, and return
+    /// the response.
+    async fn create_with(fake: &Fake, extra: &[(&str, &str)]) -> Response {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let mut fields = vec![("project_id", "10"), ("subject", "c")];
+        fields.extend_from_slice(extra);
+        let form = create_form(&c, &fields);
+        create_core(&PageStore(fake), &ctx(Some(&who), &headers, false), &form).await
+    }
+
+    /// The assignee is validated against the project's assignable people, like the responsible
+    /// person: for a duplicate and for a plain create. One case per kind of refusal the store
+    /// answers with "not in the list" (a locked person, a person with no assignable role, a
+    /// non-member are all absent from it); nothing is stored and no relation is added.
+    #[tokio::test]
+    async fn an_assignee_who_cannot_be_assigned_is_refused_with_nothing_stored() {
+        for (label, assignee) in [("locked", "7"), ("not assignable or not a member", "8")] {
+            for copy in [false, true] {
+                let mut fake = carrier();
+                // Locked 7 and non-assignable 8 are both absent from the list.
+                fake.assignable_users = vec![9];
+                let mut extra = vec![("assigned_to_id", assignee)];
+                if copy {
+                    extra.push(("copied_from", "101"));
+                }
+                let resp = create_with(&fake, &extra).await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{label} copy={copy}"
+                );
+                let html = body(resp).await;
+                assert!(
+                    html.contains("not allowed to be &#39;Assignee&#39;")
+                        || html.contains("not allowed to be 'Assignee'"),
+                    "{label} copy={copy}: {html}"
+                );
+                assert!(fake.inserts.lock().unwrap().is_empty(), "{label}: stored");
+                assert!(
+                    fake.relations.lock().unwrap().is_empty(),
+                    "{label}: related"
+                );
+            }
+        }
+    }
+
+    /// An assignable assignee, and a blank or zero one (which the contract does not check), is
+    /// accepted, for a duplicate and a plain create.
+    #[tokio::test]
+    async fn an_assignable_assignee_creates() {
+        for copy in [false, true] {
+            for (assignee, expected) in [("8", Some(8)), ("0", Some(0)), ("", None)] {
+                let fake = carrier();
+                let mut extra = vec![("assigned_to_id", assignee)];
+                if copy {
+                    extra.push(("copied_from", "101"));
+                }
+                let resp = create_with(&fake, &extra).await;
+                assert_eq!(resp.status(), StatusCode::SEE_OTHER, "{assignee:?} {copy}");
+                let inserts = fake.inserts.lock().unwrap();
+                assert_eq!(inserts.len(), 1);
+                assert_eq!(inserts[0].assigned_to_id, expected, "{assignee:?} {copy}");
+            }
+        }
+    }
+
+    /// A caller who may not add work packages in the project gets the create's own refusal, not
+    /// an answer about who is assignable there. Disable-check: reading the list before the
+    /// permission would turn this 403 into a 422.
+    #[tokio::test]
+    async fn the_assignee_list_is_not_read_for_a_caller_who_may_not_add() {
+        let mut fake = Fake::new().member_of(PROJECT, &[VIEW_WORK_PACKAGES]);
+        fake.assignable_users = vec![9];
+        let resp = create_with(&fake, &[("assigned_to_id", "7")]).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(fake.inserts.lock().unwrap().is_empty());
+        // The same caller with the permission is told.
+        let mut allowed = Fake::new().member_of(PROJECT, &[mutation::ADD_WORK_PACKAGES]);
+        allowed.assignable_users = vec![9];
+        let resp = create_with(&allowed, &[("assigned_to_id", "7")]).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    /// A fault reading the assignable people for the assignee is a 500 and writes nothing.
+    #[tokio::test]
+    async fn a_fault_reading_the_assignees_writes_nothing() {
+        let mut fake = carrier();
+        fake.lists_fail = vec!["people"];
+        let resp = create_with(&fake, &[("assigned_to_id", "8")]).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(fake.inserts.lock().unwrap().is_empty());
+    }
+
+    /// A duplicate whose `parent_id` is posted by hand gets the create's parent check, not the
+    /// original's parent: a parent the caller cannot view and a milestone are refused, and
+    /// nothing is stored or related.
+    #[tokio::test]
+    async fn a_duplicate_with_a_hand_posted_parent_is_checked_like_a_create() {
+        let mut hidden = carrier();
+        hidden.others.insert(60, {
+            let mut p = original();
+            p.id = 60;
+            p.project_id = OTHER_PROJECT;
+            p
+        });
+        let mut milestone = carrier();
+        milestone.milestone = true;
+        for (label, fake, parent, message) in [
+            ("hidden parent", hidden, "60", "Parent may not be accessed."),
+            (
+                "milestone parent",
+                milestone,
+                "50",
+                "Parent cannot be a milestone.",
+            ),
+        ] {
+            let resp = create_with(&fake, &[("copied_from", "101"), ("parent_id", parent)]).await;
+            assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY, "{label}");
+            assert!(body(resp).await.contains(message), "{label}");
+            assert!(fake.inserts.lock().unwrap().is_empty(), "{label}: stored");
+            assert!(
+                fake.relations.lock().unwrap().is_empty(),
+                "{label}: related"
+            );
+        }
+    }
+
+    /// A fault reading any one of the lists the carried attributes are checked against is a 500
+    /// and writes nothing: an attribute is never dropped, or carried, on a guess. Each list is
+    /// failed alone, so none can hide behind another's error.
+    #[tokio::test]
+    async fn a_fault_reading_an_assignable_list_writes_nothing() {
+        for list in ["versions", "people", "categories"] {
+            let mut fake = carrier();
+            fake.lists_fail = vec![list];
+            let (resp, row) = duplicate_on(&fake).await;
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{list}");
+            assert!(row.is_none(), "{list}: wrote");
+            assert!(fake.relations.lock().unwrap().is_empty(), "{list}: related");
+        }
+    }
+
+    /// The notice on the detail page reads only the four attribute names a duplicate can drop.
+    #[test]
+    fn the_dropped_attribute_notice_names_only_known_attributes() {
+        let q = |v: &str| HashMap::from([("copy_dropped".to_string(), v.to_string())]);
+        assert_eq!(copy_dropped_notice(&HashMap::new()), "");
+        let html = copy_dropped_notice(&q("responsible,parent"));
+        assert!(
+            html.contains("original's parent, responsible person"),
+            "fixed order, readable names: {html}"
+        );
+        // Nothing else is echoed.
+        assert_eq!(copy_dropped_notice(&q("<script>alert(1)</script>,id")), "");
+        let html = copy_dropped_notice(&q("version,<b>x</b>"));
+        assert!(
+            html.contains("original's version:") && !html.contains("<b>"),
+            "{html}"
+        );
+    }
+
+    /// A failed relation insert leaves the copy, with no relation and no notice (the relation is
+    /// not an attribute of the copy).
+    #[tokio::test]
+    async fn a_failed_relation_insert_still_creates_the_copy() {
+        let mut fake = carrier();
+        fake.relation_fails = true;
+        let (resp, row) = duplicate_on(&fake).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(location(&resp), "/work_packages/500");
+        assert!(row.is_some());
+        assert!(fake.relations.lock().unwrap().is_empty());
+    }
+
+    /// A plain create, with no `copied_from`, adds no relation and takes nothing from any
+    /// other work package; a version and a category posted by hand are ignored.
+    #[tokio::test]
+    async fn a_plain_create_adds_no_relation_and_ignores_copy_only_fields() {
+        let fake = duplicator();
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let form = create_form(
+            &c,
+            &[
+                ("project_id", "10"),
+                ("subject", "Plain"),
+                ("version_id", "3"),
+                ("category_id", "2"),
+            ],
+        );
+        let resp = create_core(&PageStore(&fake), &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+        assert!(fake.relations.lock().unwrap().is_empty());
+        let inserts = fake.inserts.lock().unwrap();
+        assert_eq!((inserts[0].version_id, inserts[0].parent_id), (None, None));
+    }
+
+    /// Without `manage_work_package_relations` the copy is created and no relation is added,
+    /// the way the relation API refuses the browser's second request.
+    #[tokio::test]
+    async fn the_relation_needs_manage_work_package_relations() {
+        let mut with = duplicator();
+        with.memberships
+            .get_mut(&PROJECT)
+            .unwrap()
+            .insert(MANAGE_WORK_PACKAGE_RELATIONS.to_string());
+        let without = duplicator();
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let form = create_form(
+            &c,
+            &[
+                ("project_id", "10"),
+                ("subject", "c"),
+                ("copied_from", "101"),
+            ],
+        );
+        for (fake, expected) in [(&with, 1), (&without, 0)] {
+            let resp =
+                create_core(&PageStore(fake), &ctx(Some(&who), &headers, false), &form).await;
+            assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+            assert_eq!(fake.inserts.lock().unwrap().len(), 1);
+            assert_eq!(fake.relations.lock().unwrap().len(), expected);
+        }
+    }
+
+    /// The relation is its own request, made against the project as it is when the copy is
+    /// saved: an archived project, or one whose state cannot be read, gets no relation. The
+    /// copy and its redirect are not the helper's to undo, so the helper is tested directly (the
+    /// fake's project state cannot change between the create and the relation step).
+    #[tokio::test]
+    async fn the_relation_is_refused_in_an_archived_project_and_when_the_state_is_unreadable() {
+        let caller = Caller::Actor {
+            login: "alice".into(),
+        };
+        let mut copy = original();
+        copy.id = 500;
+        let mut active = carrier();
+        active.active = Ok(true);
+        let mut archived = carrier();
+        archived.active = Ok(false);
+        let mut unreadable = carrier();
+        unreadable.active = Err(StoreError("boom".into()));
+        for (label, fake, expected) in [
+            ("active", &active, 1),
+            ("archived", &archived, 0),
+            ("unreadable", &unreadable, 0),
+        ] {
+            relate_copy_to_original(&PageStore(fake), &caller, &copy, 101).await;
+            assert_eq!(fake.relations.lock().unwrap().len(), expected, "{label}");
+        }
+    }
+
+    /// A refused create adds no relation: an invalid copy (422), a copy posted for another
+    /// project than its original's, and an unreadable `copied_from`.
+    #[tokio::test]
+    async fn a_refused_duplicate_adds_no_relation() {
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let mut adds_elsewhere = duplicator();
+        adds_elsewhere.memberships.insert(
+            OTHER_PROJECT,
+            DUPLICATOR.iter().map(|p| p.to_string()).collect(),
+        );
+        let cases = [
+            (
+                "bad date",
+                &duplicator(),
+                vec![("project_id", "10"), ("due_date", "soon")],
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "other project",
+                &adds_elsewhere,
+                vec![("project_id", "20"), ("subject", "x")],
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "unreadable copied_from",
+                &duplicator(),
+                vec![
+                    ("project_id", "10"),
+                    ("subject", "x"),
+                    ("copied_from", "abc"),
+                ],
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ];
+        for (label, fake, mut fields, status) in cases {
+            if !fields.iter().any(|(k, _)| *k == "copied_from") {
+                fields.push(("copied_from", "101"));
+            }
+            let form = create_form(&c, &fields);
+            let resp =
+                create_core(&PageStore(fake), &ctx(Some(&who), &headers, false), &form).await;
+            assert_eq!(resp.status(), status, "{label}");
+            assert!(fake.inserts.lock().unwrap().is_empty(), "{label}: wrote");
+            assert!(
+                fake.relations.lock().unwrap().is_empty(),
+                "{label}: related"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_duplicate_links_back_to_its_copy_form() {
+        let fake = duplicator();
+        let (who, c) = (alice(), cookie());
+        let headers = headers_with_cookie(&c);
+        let form = create_form(
+            &c,
+            &[
+                ("project_id", "10"),
+                ("due_date", "soon"),
+                ("copied_from", "101"),
+            ],
+        );
+        let resp = create_core(&PageStore(&fake), &ctx(Some(&who), &headers, false), &form).await;
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let html = body(resp).await;
+        assert!(html.contains("href=\"/work_packages/101/copy\""), "{html}");
     }
 }

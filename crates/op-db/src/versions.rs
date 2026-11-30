@@ -211,6 +211,54 @@ impl VersionRepository {
         Ok(rows)
     }
 
+    /// The open versions a work package of `project_id` may be given: `project.assignable_versions`
+    /// (`app/models/projects/versions.rb`), `Version.shared_with(project).with_status_open`
+    /// (`app/models/versions/scopes/shared_with.rb`, `rolled_up.rb`), scope by scope:
+    ///
+    /// - the project's own versions, whatever the project's state;
+    /// - `system` versions of an active project;
+    /// - `tree` versions of an active project in the same tree as `project` (the root's nested
+    ///   set: `lft >= root.lft AND rgt <= root.rgt`);
+    /// - `descendants` and `hierarchy` versions of an active ancestor (`lft < p.lft AND
+    ///   rgt > p.rgt`);
+    /// - `hierarchy` versions of an active project in `project`'s own subtree (`rolled_up`:
+    ///   `lft >= p.lft AND rgt <= p.rgt`).
+    ///
+    /// It does not add "the version the work package already has" (`persisted_target_versions`);
+    /// a new work package has none. [`Self::find_shared_with_project`] is left as it was.
+    pub async fn find_open_assignable_for_project(
+        &self,
+        project_id: i64,
+    ) -> Result<Vec<VersionRow>, RepositoryError> {
+        let rows = sqlx::query_as::<_, VersionRow>(
+            r#"
+            SELECT v.id, v.project_id, v.name, v.description, v.effective_date, v.start_date,
+                   v.status, v.sharing, v.wiki_page_title, v.created_at, v.updated_at
+            FROM versions v
+            JOIN projects vp ON vp.id = v.project_id
+            JOIN projects p ON p.id = $1
+            LEFT JOIN projects root
+                   ON root.parent_id IS NULL AND root.lft <= p.lft AND root.rgt >= p.rgt
+            WHERE v.status = 'open'
+              AND (v.project_id = p.id
+                   OR (vp.active
+                       AND (v.sharing = 'system'
+                            OR (v.sharing = 'tree'
+                                AND vp.lft >= root.lft AND vp.rgt <= root.rgt)
+                            OR (v.sharing IN ('hierarchy', 'descendants')
+                                AND vp.lft < p.lft AND vp.rgt > p.rgt)
+                            OR (v.sharing = 'hierarchy'
+                                AND vp.lft >= p.lft AND vp.rgt <= p.rgt))))
+            ORDER BY v.name ASC, v.id ASC
+            "#,
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows)
+    }
+
     /// Check if a version name is unique within a project
     pub async fn is_name_unique(
         &self,
