@@ -4079,7 +4079,9 @@ async fn delete_step(pool: &PgPool, verify: &PgPool, t: &mut Tally) {
     assert!(gone.time_entries.is_empty(), "D's time entry is deleted");
     assert!(gone.attachments.is_empty(), "D's attachment is destroyed");
     assert!(
-        attachment_journals(&verify, &d_attachments).await.is_empty(),
+        attachment_journals(&verify, &d_attachments)
+            .await
+            .is_empty(),
         "and the attachment's journals with it (`Attachment` is `acts_as_journalized`)"
     );
     assert_eq!(
