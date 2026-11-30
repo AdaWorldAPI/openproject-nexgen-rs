@@ -8639,16 +8639,16 @@ mod write_path_tests {
     }
 
     /// An unknown id on the edit, update and delete pages is the same not-found page.
-    #[test]
-    fn a_mutation_not_found_is_the_work_package_not_found_page() {
-        assert_eq!(
-            mutation_error_page(MutationError::NotFound).status(),
-            StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            delete_error_page(MutationError::NotFound).status(),
-            StatusCode::NOT_FOUND
-        );
+    #[tokio::test]
+    async fn a_mutation_not_found_is_the_work_package_not_found_page() {
+        for resp in [
+            mutation_error_page(MutationError::NotFound),
+            delete_error_page(MutationError::NotFound),
+        ] {
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            let html = body(resp).await;
+            assert!(html.contains(NOTICE_FILE_NOT_FOUND), "{html}");
+        }
     }
 
     /// A refused child create links back to the child form, not to the bare project form.
