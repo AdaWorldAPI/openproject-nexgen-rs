@@ -117,7 +117,7 @@ impl<T> PaginatedResponse<T> {
         total: i64,
         params: &PaginationParams,
         base_url: &str,
-        element_type: &str,
+        _element_type: &str,
     ) -> Self {
         let offset = params.offset();
         let count = items.len() as i64;
@@ -257,14 +257,18 @@ pub enum FilterOperator {
 }
 
 impl FilterOperator {
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "returns Option, not Result; callers rely on that"
+    )]
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "=" | "==" => Some(Self::Equals),
             "!" | "!=" | "<>" => Some(Self::NotEquals),
             "~" => Some(Self::Contains),
             "!~" => Some(Self::NotContains),
-            ">" | ">" => Some(Self::GreaterThan),
-            "<" | "<" => Some(Self::LessThan),
+            ">" => Some(Self::GreaterThan),
+            "<" => Some(Self::LessThan),
             ">=" | "≥" => Some(Self::GreaterOrEqual),
             "<=" | "≤" => Some(Self::LessOrEqual),
             "|" => Some(Self::In),

@@ -21,7 +21,7 @@ use validator::Validate;
 ///   has_many :roles, through: :member_roles
 /// end
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct Member {
     pub id: Option<Id>,
@@ -41,20 +41,6 @@ pub struct Member {
 
     pub created_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
-}
-
-impl Default for Member {
-    fn default() -> Self {
-        Self {
-            id: None,
-            principal_id: 0,
-            project_id: None,
-            role_ids: Vec::new(),
-            notification_message: None,
-            created_at: None,
-            updated_at: None,
-        }
-    }
 }
 
 impl Identifiable for Member {
