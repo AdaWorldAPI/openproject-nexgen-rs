@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use a2ui_layout::{LayoutMode, Region, RIGHT_SLIM_PX, ZONES_CSS};
-use axum::extract::{Extension, Form, Path, State};
+use axum::extract::{Extension, Form, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 
@@ -426,7 +426,10 @@ struct OwnedRow {
 }
 
 /// GET `/` — the kanban board.
-pub async fn board_page(State(state): State<Arc<AppState>>) -> Html<String> {
+pub async fn board_page(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Html<String> {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("OpenProject RS — Board", "the board");
     };
@@ -450,7 +453,7 @@ pub async fn board_page(State(state): State<Arc<AppState>>) -> Html<String> {
         projects.len(),
         statuses.len(),
     );
-    let fragment = render_board(&statuses, &wps, &projects);
+    let fragment = render_board(&statuses, &wps, &projects, sort_order(&query, "subject"));
 
     Html(page_shell_at(
         "/",
@@ -470,6 +473,7 @@ fn render_board(
     statuses: &[StatusRow],
     wps: &[op_db::work_packages::WorkPackageRow],
     projects: &[ProjectRow],
+    subject_order: Option<bool>,
 ) -> String {
     let class = project_work_item();
     let basis = wp_basis();
@@ -491,6 +495,10 @@ fn render_board(
         let mut in_status: Vec<&op_db::work_packages::WorkPackageRow> =
             wps.iter().filter(|w| w.status_id == status.id).collect();
         in_status.sort_by_key(|w| w.id);
+        // `?sort=subject:asc|desc` orders each status column by subject.
+        if let Some(asc) = subject_order {
+            sort_by_text(&mut in_status, asc, |w| w.subject.clone());
+        }
         let count = in_status.len() as u32;
 
         for (i, wp) in in_status.into_iter().enumerate() {
@@ -603,13 +611,41 @@ fn not_connected_page(title: &str, subject: &str) -> Html<String> {
 /// A small breadcrumb back to the board, prepended above every detail page.
 const BREADCRUMB: &str = "<p class=\"breadcrumb\"><a href=\"/\">← Board</a></p>";
 
-/// Breadcrumb + "Edit" link, used above the two detail pages (work
-/// package / project) so the reader lands directly on the render-bake
-/// `HtmlForm` edit route for that record.
-fn detail_toolbar(edit_href: &str) -> String {
-    format!(
-        "<p class=\"breadcrumb\"><a href=\"/\">← Board</a> · <a href=\"{edit_href}\" class=\"edit-link\">✎ Edit</a></p>"
-    )
+/// Breadcrumb, plus an "Edit" link to the render-bake `HtmlForm` edit route
+/// when the caller may edit the record. The link is shown exactly when the
+/// edit form would open (the same authorization), so it never leads to a 403.
+fn detail_toolbar(edit_href: Option<&str>) -> String {
+    match edit_href {
+        Some(href) => format!(
+            "<p class=\"breadcrumb\"><a href=\"/\">← Board</a> · <a href=\"{}\" class=\"edit-link\">✎ Edit</a></p>",
+            esc(href)
+        ),
+        None => BREADCRUMB.to_string(),
+    }
+}
+
+/// The order a `?sort=<column>:asc|desc` query asks for on `column`
+/// (`Some(true)` ascending), as the list template's sortable header links it.
+/// Any other value, or another column, asks for nothing.
+fn sort_order(query: &HashMap<String, String>, column: &str) -> Option<bool> {
+    let (col, dir) = query.get("sort")?.split_once(':')?;
+    if col != column {
+        return None;
+    }
+    match dir {
+        "asc" => Some(true),
+        "desc" => Some(false),
+        _ => None,
+    }
+}
+
+/// Sorts `items` by the case-folded `key`, ascending or descending, keeping
+/// equal keys in their incoming order.
+fn sort_by_text<T>(items: &mut [T], ascending: bool, key: impl Fn(&T) -> String) {
+    items.sort_by_cached_key(|i| key(i).to_lowercase());
+    if !ascending {
+        items.reverse();
+    }
 }
 
 // ── Work package detail ──────────────────────────────────────────────
@@ -623,6 +659,8 @@ fn detail_toolbar(edit_href: &str) -> String {
 pub async fn work_package_detail(
     Path(id): Path<i64>,
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
 ) -> Response {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Work package", "this page").into_response();
@@ -684,7 +722,7 @@ pub async fn work_package_detail(
         .unwrap_or_else(|| format!("#{}", wp.author_id));
 
     let assignee_name = match wp.assigned_to_id {
-        Some(uid) => UserRepository::new(pool)
+        Some(uid) => UserRepository::new(pool.clone())
             .find_by_id(uid)
             .await
             .ok()
@@ -704,7 +742,15 @@ pub async fn work_package_detail(
         &assignee_name,
     );
 
-    let toolbar = detail_toolbar(&format!("/work_packages/{id}/edit"));
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    let caller = write_guard::caller_of(ctx.who, ctx.allow_anonymous);
+    let may_edit =
+        mutation::authorize_update(&PageStore(&PgWpStore { pool: pool.clone() }), &caller, id)
+            .await
+            .is_ok();
+    let edit_href = format!("/work_packages/{id}/edit");
+    let toolbar = detail_toolbar(may_edit.then_some(edit_href.as_str()));
     Html(page_shell_at(
         "/",
         &format!("Work package #{id} — {}", esc(&wp.subject)),
@@ -1082,9 +1128,10 @@ fn lookup<T, E: std::fmt::Display>(
 /// fault 500 without the database error echoed. Nothing else reaches a page from the boundary.
 fn mutation_error_page(e: MutationError, id: i64) -> Response {
     match e {
-        MutationError::Unauthenticated | MutationError::Forbidden => {
-            forbidden("You are not allowed to edit this work package.")
-        }
+        MutationError::Unauthenticated => forbidden(
+            "Editing needs a signed-in user. Sign in, or ask the administrator to configure sign-in.",
+        ),
+        MutationError::Forbidden => forbidden("You are not allowed to edit this work package."),
         MutationError::NotFound => status_page(
             StatusCode::NOT_FOUND,
             "Work package not found",
@@ -1517,15 +1564,21 @@ fn parse_wp_update(
 /// GET `/projects` — the project list page. Closes the `nav::menu()`
 /// "Projects" link's connectivity gap: without this route, the
 /// menu-derived link points at a 404.
-pub async fn project_index(State(state): State<Arc<AppState>>) -> Html<String> {
+pub async fn project_index(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Html<String> {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Projects", "the project list");
     };
 
-    let projects = ProjectRepository::new(pool)
+    let mut projects = ProjectRepository::new(pool)
         .find_all(200, 0)
         .await
         .unwrap_or_default();
+    if let Some(asc) = sort_order(&query, "name") {
+        sort_by_text(&mut projects, asc, |p| p.name.clone());
+    }
 
     let fragment = render_project_index(&projects);
 
@@ -1637,6 +1690,9 @@ fn render_project_index(projects: &[ProjectRow]) -> String {
 pub async fn project_detail(
     Path(id): Path<i64>,
     State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    who: Option<Extension<Who>>,
 ) -> Html<String> {
     let Some(pool) = state.db.clone() else {
         return not_connected_page("Project", "this page");
@@ -1662,15 +1718,24 @@ pub async fn project_detail(
     // the child list view under the parent detail, Lego-style, instead
     // of leaving the reader to navigate away and filter by hand.
     if nav::route_for("ProjectWorkItem").is_some() {
-        let items = op_db::WorkPackageRepository::new(pool)
+        let mut items = op_db::WorkPackageRepository::new(pool.clone())
             .find_by_project(id, op_db::repository::Pagination::new(500, 0))
             .await
             .map(|p| p.items)
             .unwrap_or_default();
+        if let Some(asc) = sort_order(&query, "subject") {
+            sort_by_text(&mut items, asc, |w| w.subject.clone());
+        }
         fragment.push_str(&render_project_work_items_stack(&items));
     }
 
-    let toolbar = detail_toolbar(&format!("/projects/{id}/edit"));
+    let who = who.map(|Extension(w)| w);
+    let ctx = WriteCtx::from_request(who.as_ref(), &headers);
+    let may_edit = authorize_project(&pool, &ctx, &row, EDIT_PROJECT)
+        .await
+        .is_ok();
+    let edit_href = format!("/projects/{id}/edit");
+    let toolbar = detail_toolbar(may_edit.then_some(edit_href.as_str()));
     Html(page_shell_at(
         "/projects",
         &format!("Project — {}", esc(&row.name)),
@@ -2538,13 +2603,70 @@ mod tests {
         ];
         let projects = vec![project(10, "Nexgen")];
 
-        let html = render_board(&statuses, &wps, &projects);
+        let html = render_board(&statuses, &wps, &projects, None);
 
         assert!(html.contains("Fix the login bug"), "{html}");
         assert!(html.contains("Write the board page"), "{html}");
         assert!(html.contains("In Progress"), "{html}");
         assert!(html.contains("New"), "{html}");
         assert!(html.contains("Nexgen"), "{html}");
+    }
+
+    /// `?sort=subject:asc|desc` orders each status column by subject,
+    /// case-folded; without it the column stays in id order.
+    #[test]
+    fn the_board_sorts_each_status_column_by_subject_when_asked() {
+        let statuses = vec![status(1, "New", 1)];
+        let wps = vec![
+            work_package(101, "beta", 10, 1, 0),
+            work_package(102, "Alpha", 10, 1, 0),
+            work_package(103, "gamma", 10, 1, 0),
+        ];
+        let projects = vec![project(10, "Nexgen")];
+        let order = |html: &str| -> Vec<usize> {
+            ["Alpha", "beta", "gamma"]
+                .iter()
+                .map(|t| html.find(t).expect("subject rendered"))
+                .collect()
+        };
+        let asc = order(&render_board(&statuses, &wps, &projects, Some(true)));
+        assert!(asc[0] < asc[1] && asc[1] < asc[2], "{asc:?}");
+        let desc = order(&render_board(&statuses, &wps, &projects, Some(false)));
+        assert!(desc[0] > desc[1] && desc[1] > desc[2], "{desc:?}");
+        // No sort: id order (beta 101, Alpha 102, gamma 103).
+        let none = order(&render_board(&statuses, &wps, &projects, None));
+        assert!(none[1] < none[0] && none[0] < none[2], "{none:?}");
+    }
+
+    #[test]
+    fn a_sort_query_names_its_column_and_direction() {
+        let q = |v: &str| HashMap::from([("sort".to_string(), v.to_string())]);
+        assert_eq!(sort_order(&q("subject:asc"), "subject"), Some(true));
+        assert_eq!(sort_order(&q("subject:desc"), "subject"), Some(false));
+        assert_eq!(
+            sort_order(&q("name:asc"), "subject"),
+            None,
+            "another column"
+        );
+        assert_eq!(sort_order(&q("subject:sideways"), "subject"), None);
+        assert_eq!(sort_order(&q("subject"), "subject"), None);
+        assert_eq!(sort_order(&HashMap::new(), "subject"), None);
+    }
+
+    /// The Edit link is shown only when the caller may edit; otherwise the
+    /// toolbar is the plain breadcrumb, so no visible link leads to a 403.
+    #[test]
+    fn the_detail_toolbar_links_edit_only_when_allowed() {
+        let shown = detail_toolbar(Some("/work_packages/7/edit"));
+        assert!(
+            shown.contains("href=\"/work_packages/7/edit\" class=\"edit-link\""),
+            "{shown}"
+        );
+        let hidden = detail_toolbar(None);
+        assert!(!hidden.contains("edit-link"), "{hidden}");
+        assert_eq!(hidden, BREADCRUMB);
+        // The href is escaped.
+        assert!(detail_toolbar(Some("/x\"y")).contains("/x&quot;y"));
     }
 
     /// Proves the detail-view render path (`render_detail` /
