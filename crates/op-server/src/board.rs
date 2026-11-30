@@ -9480,6 +9480,18 @@ mod write_path_tests {
         assert!(shown_any, "shown to someone, or this proves nothing");
     }
 
+    /// The copy form turns a signed-out caller away with the sign-in message, even in the demo
+    /// posture where an anonymous principal would pass every permission check.
+    #[tokio::test]
+    async fn the_copy_form_asks_a_signed_out_caller_to_sign_in() {
+        let none = HeaderMap::new();
+        for demo in [false, true] {
+            let resp = copy_form_core(&duplicator(), 101, &ctx(None, &none, demo)).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "demo={demo}");
+            assert!(body(resp).await.contains(SIGN_IN_TO_EDIT), "demo={demo}");
+        }
+    }
+
     /// A work package the caller may not view answers exactly like an id that names nothing, on
     /// the copy form and on the create, so the answer is not an existence oracle; one the caller
     /// may view but not duplicate is a plain 403.
